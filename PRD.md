@@ -192,6 +192,18 @@ ebs_storage:
   verify_after_setup: true
 ```
 
+### 4.8 Launch Template Version Viewer
+
+| Attribute       | Detail |
+|-----------------|--------|
+| **Description** | Display launch template drift information for each EC2 instance in the instance table. Shows whether the instance was launched with the latest version of its launch template or is running an outdated version. Enables fleet managers to identify instances requiring rotation or relaunch at a glance. |
+| **Behavior**    | Adds a single **LT Version** column (14 characters wide) to the EC2 instance table. The column renders a compact drift indicator: `v3` (current), `v3/v5 !` (stale — launched version / latest version with `!` drift marker), `-` (instance not launched from a template), or `...` (template metadata still loading). The column is visible by default but can be toggled off with the `t` key to reclaim horizontal space on narrow terminals. When hidden, a `[LT hidden]` label appears in the status bar. Sort by this column (`s` → select LT) groups drifted instances together. Search matches against launch template name and version. A drift summary counter appears in the status bar when drift is detected (e.g., `3 drifted`). |
+| **Data Source**  | **Phase 1 (zero extra API calls):** Launch template ID and launched version are extracted from AWS-managed instance tags returned by `ec2:DescribeInstances`: `aws:ec2launchtemplate:id` and `aws:ec2launchtemplate:version`. These tags are present on instances launched via RunInstances/CreateFleet with a template reference or via Auto Scaling Groups. Instances launched by Terraform or other tools that expand template parameters inline will NOT carry these tags — they display `-`. **Phase 2 (background, per-region):** After the instance table renders, unique launch template IDs are grouped by region. One `ec2:DescribeLaunchTemplates` call per region resolves template names and `LatestVersionNumber`. Results are cached in memory with a 5-minute TTL; the `r` (refresh) key clears the cache and re-fetches both instances and template metadata. |
+| **IAM Permissions** | Requires `ec2:DescribeLaunchTemplates` in addition to the existing `ec2:DescribeInstances`. If the IAM policy lacks this permission, Phase 2 degrades gracefully: the LT Version column shows the launched version (from tags) but `?` instead of the latest version. A one-time warning appears in the status bar: `"LT latest version unavailable — check ec2:DescribeLaunchTemplates permission"`. |
+| **Edge Cases** | **Deleted templates:** If a template ID from an instance tag is not found in the `DescribeLaunchTemplates` response (template was deleted), the column shows `v3 [DEL]`. **No template:** Shows `-`. **Phase 2 in progress:** Shows `v3 ...`. **Cross-region:** Template lookups are per-region using the correct regional EC2 client. |
+| **Concurrency** | Template IDs are deduplicated per region. One `DescribeLaunchTemplates` call per region (supports up to 200 IDs; batched if more). Calls run concurrently across regions using the existing worker pool pattern. Typical fleet: 500 instances sharing 5 templates = 1 API call per region, resolving in < 500ms. Results cached in a side map (`map[string]LaunchTemplateInfo`) on the `InstancesModel`, not embedded in each `EC2Instance` struct — this avoids mutation of value-type slices during async updates. |
+| **Priority**    | P1 |
+
 ## 5. User Flows
 
 ### 5.1 Primary Flow — Multi-Host SSH
@@ -411,6 +423,7 @@ paramstore:
 | **Phase 5** | Parameter Store & Secrets Manager Viewer |
 | **Phase 6** | EBS Storage Manager — AppState refactor to FeatureController + Simple Mount + Discovery + Cleanup |
 | **Phase 7** | EBS Storage Manager — Multi-RAID + LVM-Only modes (config file driven) |
+| **Phase 8** | Launch Template Version Viewer — drift detection in EC2 instance table |
 
 ## 12. Open Questions
 
@@ -816,3 +829,46 @@ Section 4.7 is the most ambitious feature in the PRD. It transforms cloudpilot f
 The phasing decision — Simple Mount + Discovery + Cleanup in Phase 6, RAID/LVM with config files in Phase 7 — correctly manages scope and risk. The FeatureController refactor as a Phase 6 prerequisite prevents the AppState explosion that would otherwise make the codebase unmaintainable.
 
 **Consensus: The PRD is ready for implementation planning, contingent on the FeatureController refactor being completed first.**
+
+---
+
+## Appendix D: Devil's Advocate Review — Section 4.8 Launch Template Version Viewer
+
+> Adversarial review of the Launch Template Version Viewer feature. Two rounds conducted. Consensus reached after Round 2.
+
+### D.1 Assumptions That May Be Wrong
+
+**A1: Tags `aws:ec2launchtemplate:id` and `aws:ec2launchtemplate:version` are reliably present.**
+These are AWS-managed system tags, present only on instances launched via RunInstances/CreateFleet with a template reference or Auto Scaling. Terraform/Pulumi expanding template parameters inline will NOT carry these tags. **Resolution: PRD explicitly documents this limitation; affected instances show `-`.**
+
+**A2: `DescribeLaunchTemplates` batch limit is 200 IDs.**
+The `LaunchTemplateIds` filter parameter does not have a hard-documented limit, but `MaxResults` caps response pagination at 200. Testing with >200 IDs should be done empirically. **Resolution: Plan handles pagination via NextToken.**
+
+**A3: Session-duration caching is sufficient.**
+Long-running sessions could serve stale drift data. **Resolution: 5-minute TTL cache with refresh key clearing both instances and template metadata.**
+
+### D.2 Critical Issues Found and Resolved
+
+| # | Issue | Severity | Resolution |
+|---|-------|----------|------------|
+| 1 | **Terminal width overflow:** Adding columns broke table on terminals < 140 cols | Critical | Column width reduced to 14 chars. `fixedTotal()` is a method adapting to toggle state. `'t'` key hides column. |
+| 2 | **Dual-slice mutation race:** Patching both `instances[]` and `filtered[]` by index caused data corruption when user had active search | Critical | Side map approach. Template info in `map[string]LaunchTemplateInfo` on InstancesModel. formatLTVersion() reads map at render time. Zero mutation of instance slices. |
+| 3 | **Filtered slice staleness:** Patching `filtered` independently lost patches when user changed search query | High | SetTemplateInfo() only sets the map and flag. No re-filter or re-sort triggered. View reads from map. |
+| 4 | **Value-receiver dispatch ordering:** LaunchTemplateVersionsMsg consumed by InstancesModel.Update() before EC2Controller could handle it | High | Handled in EC2Controller.Update switch BEFORE generic dispatch. |
+| 5 | **Per-region API calls:** PRD said "single API call" but instances span multiple regions | High | Corrected to one DescribeLaunchTemplates call per region, concurrent. |
+| 6 | **IAM permissions undocumented:** ec2:DescribeLaunchTemplates required but not stated | High | Dedicated IAM Permissions row in PRD. Graceful degradation with status bar warning. |
+| 7 | **Goroutine leak on GoBack:** Phase 2 fetch continued running with no cancellation | High | cancelLT context.CancelFunc on EC2Controller, cancelled on GoBack. |
+| 8 | **Deleted templates unhandled:** Template deleted after instance launch caused undefined behavior | Medium | Template IDs pre-populated as Deleted=true. Found ones overwrite. UI shows "v3 [DEL]". |
+
+### D.3 Remaining Concerns (Post-Consensus)
+
+| # | Severity | Finding | Note |
+|---|----------|---------|------|
+| 1 | Medium | On 120-col terminal with LT visible, total row width is 128 — still overflows. Toggle is manual workaround. | Consider auto-hiding LT column when terminal width < 130. Addressable during implementation. |
+| 2 | Medium | cancelLT only called on GoBack, not on full app quit (Ctrl+C/q). | Process exit cleans up. Not a resource leak risk. |
+| 3 | Low | Sort by LT before Phase 2 completes produces no-op sort (all items non-stale). Rows may re-order when data arrives. | Acceptable trade-off vs. cursor jank from forced re-sort. |
+| 4 | Low | `$Default`/`$Latest` version strings in tags are resolved to numeric at launch time by AWS. No special handling needed. | Documented in plan for implementer awareness. |
+
+### D.4 Verdict
+
+**Consensus reached after 2 rounds.** All critical and high issues from Round 1 are resolved in the revised PRD and implementation plan. The side-map design eliminates the entire class of value-type mutation bugs. The remaining medium-severity concerns (auto-hide threshold, cancellation on quit) are quality-of-life items addressable during implementation without architectural changes.

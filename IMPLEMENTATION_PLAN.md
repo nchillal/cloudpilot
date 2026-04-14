@@ -672,3 +672,555 @@ Steps 3-7 can be done in parallel. Step 8 depends on all prior steps. Step 1-2 s
 | 10 | Cost estimation unspecified | Medium | Approximate lookup table with disclaimer |
 | 11 | Type-to-confirm cumbersome | Low | Acceptable safety trade-off; can polish later |
 | 12 | Tagging strategy incomplete | Low | Standard tag set defined in CreateVolumeInput |
+
+---
+---
+
+# Implementation Plan: Launch Template Version Viewer (Phase 8)
+
+## Scope
+
+Add a Launch Template version drift column to the EC2 instances table. Two-phase fetch: Phase 1 extracts template ID/version from existing DescribeInstances tags (zero extra API calls). Phase 2 resolves latest versions via DescribeLaunchTemplates in background.
+
+---
+
+## Step 1: Extend EC2Instance Struct (Minimal)
+
+**File:** `internal/aws/ec2.go`
+
+Add only the tag-sourced fields to `EC2Instance`:
+
+```go
+type EC2Instance struct {
+    Name                  string
+    InstanceID            string
+    Region                string
+    AvailabilityZone      string
+    IPAddress             string
+    State                 string
+    InstanceType          string
+    ASGName               string
+    LaunchTemplateID      string // from tag aws:ec2launchtemplate:id
+    LaunchTemplateVersion string // from tag aws:ec2launchtemplate:version (e.g., "3")
+}
+```
+
+**Design decision:** Template name and latest version are NOT stored on EC2Instance. They live in a separate `LaunchTemplateInfo` map on `InstancesModel`. This avoids:
+- Mutating value-type slices after creation (the dual-slice bug)
+- Struct bloat mixing immutable instance data with mutable async state
+- Race conditions between search/filter operations and Phase 2 updates
+
+---
+
+## Step 2: Update parseInstance() for Tag Extraction
+
+**File:** `internal/aws/ec2.go`, function `parseInstance()`
+
+The current code uses an early-exit counter (`found >= 2`) for Name and ASG tags. Extend to extract 4 tags:
+
+```go
+func parseInstance(inst types.Instance, region string) EC2Instance {
+    e := EC2Instance{Region: region}
+
+    if inst.InstanceId != nil {
+        e.InstanceID = *inst.InstanceId
+    }
+    if inst.Placement != nil && inst.Placement.AvailabilityZone != nil {
+        e.AvailabilityZone = *inst.Placement.AvailabilityZone
+    }
+    if inst.PrivateIpAddress != nil {
+        e.IPAddress = *inst.PrivateIpAddress
+    }
+    if inst.State != nil {
+        e.State = string(inst.State.Name)
+    }
+    e.InstanceType = string(inst.InstanceType)
+
+    // Extract relevant tags. Early-exit once all 4 are found.
+    found := 0
+    for _, tag := range inst.Tags {
+        if tag.Key == nil || tag.Value == nil {
+            continue
+        }
+        switch *tag.Key {
+        case "Name":
+            e.Name = *tag.Value
+            found++
+        case "aws:autoscaling:groupName":
+            e.ASGName = *tag.Value
+            found++
+        case "aws:ec2launchtemplate:id":
+            e.LaunchTemplateID = *tag.Value
+            found++
+        case "aws:ec2launchtemplate:version":
+            e.LaunchTemplateVersion = *tag.Value
+            found++
+        default:
+            continue
+        }
+        if found >= 4 {
+            break
+        }
+    }
+
+    return e
+}
+```
+
+**Performance note:** The early-exit threshold changes from 2 to 4. For instances without launch template tags, the loop scans all tags — but the switch statement short-circuits on the `default` case, and tag lists are typically < 20 entries. The added cost is negligible.
+
+---
+
+## Step 3: Add LaunchTemplateInfo Type and Fetch Functions
+
+**File:** `internal/aws/ec2.go` (append)
+
+### 3.1 Types
+
+```go
+// LaunchTemplateInfo holds resolved metadata for a launch template.
+type LaunchTemplateInfo struct {
+    Name          string
+    LatestVersion int64
+    Deleted       bool // true if template ID was not found (deleted)
+}
+```
+
+### 3.2 Single-region fetch
+
+```go
+// FetchLaunchTemplateVersions resolves latest version and name for the
+// given template IDs in a single region. Handles batching (API supports
+// filtering by template IDs; response paginated at MaxResults=200).
+// Template IDs not found in the response are marked as Deleted.
+func FetchLaunchTemplateVersions(
+    ctx context.Context,
+    ec2Client *ec2.Client,
+    templateIDs []string,
+) (map[string]LaunchTemplateInfo, error) {
+    if len(templateIDs) == 0 {
+        return nil, nil
+    }
+
+    ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+    defer cancel()
+
+    result := make(map[string]LaunchTemplateInfo, len(templateIDs))
+    
+    // Mark all as deleted initially; found ones get overwritten.
+    for _, id := range templateIDs {
+        result[id] = LaunchTemplateInfo{Deleted: true}
+    }
+
+    input := &ec2.DescribeLaunchTemplatesInput{
+        LaunchTemplateIds: templateIDs,
+    }
+
+    for {
+        out, err := ec2Client.DescribeLaunchTemplates(ctx, input)
+        if err != nil {
+            return result, fmt.Errorf("describe launch templates: %w", err)
+        }
+
+        for _, lt := range out.LaunchTemplates {
+            if lt.LaunchTemplateId == nil {
+                continue
+            }
+            info := LaunchTemplateInfo{}
+            if lt.LaunchTemplateName != nil {
+                info.Name = *lt.LaunchTemplateName
+            }
+            if lt.LatestVersionNumber != nil {
+                info.LatestVersion = *lt.LatestVersionNumber
+            }
+            result[*lt.LaunchTemplateId] = info
+        }
+
+        if out.NextToken == nil {
+            break
+        }
+        input.NextToken = out.NextToken
+    }
+
+    return result, nil
+}
+```
+
+### 3.3 Multi-region concurrent fetch
+
+```go
+// FetchLaunchTemplateVersionsMultiRegion fetches template info across
+// regions concurrently. Groups unique template IDs by region from the
+// instance list. Returns a combined map keyed by template ID.
+// Errors per region are non-fatal: affected templates show "?" in the UI.
+func FetchLaunchTemplateVersionsMultiRegion(
+    ctx context.Context,
+    clientPool *ClientPool,
+    instances []EC2Instance,
+) map[string]LaunchTemplateInfo {
+    // Group unique template IDs by region.
+    regionTemplates := make(map[string]map[string]bool)
+    for _, inst := range instances {
+        if inst.LaunchTemplateID == "" {
+            continue
+        }
+        if regionTemplates[inst.Region] == nil {
+            regionTemplates[inst.Region] = make(map[string]bool)
+        }
+        regionTemplates[inst.Region][inst.LaunchTemplateID] = true
+    }
+
+    if len(regionTemplates) == 0 {
+        return nil
+    }
+
+    type result struct {
+        info map[string]LaunchTemplateInfo
+        err  error
+    }
+
+    resultCh := make(chan result, len(regionTemplates))
+    var wg sync.WaitGroup
+
+    for region, idSet := range regionTemplates {
+        ids := make([]string, 0, len(idSet))
+        for id := range idSet {
+            ids = append(ids, id)
+        }
+        wg.Add(1)
+        go func(region string, ids []string) {
+            defer wg.Done()
+            client := clientPool.GetEC2Client(region)
+            info, err := FetchLaunchTemplateVersions(ctx, client, ids)
+            resultCh <- result{info: info, err: err}
+        }(region, ids)
+    }
+
+    go func() {
+        wg.Wait()
+        close(resultCh)
+    }()
+
+    combined := make(map[string]LaunchTemplateInfo)
+    for res := range resultCh {
+        if res.err != nil {
+            continue // Non-fatal: UI shows "?" for unresolved
+        }
+        for k, v := range res.info {
+            combined[k] = v
+        }
+    }
+
+    return combined
+}
+```
+
+---
+
+## Step 4: New Message Type and Phase 2 Wiring in EC2Controller
+
+**File:** `internal/tui/ec2_controller.go`
+
+### 4.1 New message type
+
+```go
+// LaunchTemplateVersionsMsg carries resolved template version info
+// from Phase 2 background fetch.
+type LaunchTemplateVersionsMsg struct {
+    Info map[string]awsClient.LaunchTemplateInfo
+}
+```
+
+### 4.2 Add fields to EC2Controller
+
+```go
+type EC2Controller struct {
+    pool    *awsClient.ClientPool
+    regions []string
+    config  *config.Config
+
+    state   ec2CtrlState
+    spinner spinner.Model
+
+    instances InstancesModel
+
+    done         bool
+    sshInstances []awsClient.EC2Instance
+    cancelLT     context.CancelFunc // cancels Phase 2 fetch on GoBack
+
+    width, height int
+}
+```
+
+### 4.3 Handle InstancesLoadedMsg — trigger Phase 2
+
+```go
+case InstancesLoadedMsg:
+    c.state = ec2StateInstances
+    c.instances = NewInstancesModel(msg.Instances, msg.Errors, c.config)
+    c.instances.SetSize(c.width, c.height)
+    // Phase 2: fetch launch template latest versions in background.
+    return c, c.fetchLaunchTemplateVersions(msg.Instances)
+```
+
+### 4.4 Handle LaunchTemplateVersionsMsg (BEFORE generic dispatch)
+
+Critical: this must be handled in the EC2Controller switch BEFORE delegating to `c.instances.Update(msg)`, to avoid the value-receiver copy issue.
+
+```go
+case LaunchTemplateVersionsMsg:
+    c.instances.SetTemplateInfo(msg.Info)
+    return c, nil
+```
+
+### 4.5 Context-aware Phase 2 fetch
+
+```go
+func (c *EC2Controller) fetchLaunchTemplateVersions(instances []awsClient.EC2Instance) tea.Cmd {
+    pool := c.pool
+    ctx, cancel := context.WithCancel(context.Background())
+    c.cancelLT = cancel
+    return func() tea.Msg {
+        defer cancel()
+        info := awsClient.FetchLaunchTemplateVersionsMultiRegion(ctx, pool, instances)
+        return LaunchTemplateVersionsMsg{Info: info}
+    }
+}
+```
+
+### 4.6 Cancel on GoBack
+
+In the EC2Controller's GoBack handling:
+
+```go
+if c.cancelLT != nil {
+    c.cancelLT()
+}
+c.done = true
+```
+
+---
+
+## Step 5: Template Info Side Map on InstancesModel
+
+**File:** `internal/tui/instances.go`
+
+### 5.1 Add fields
+
+```go
+type InstancesModel struct {
+    // ... existing fields ...
+    templateInfo   map[string]awsClient.LaunchTemplateInfo // keyed by template ID
+    ltResolved     bool  // true once Phase 2 completes
+    showLTColumn   bool  // toggled with 't' key
+}
+```
+
+### 5.2 Initialize in constructor
+
+```go
+func NewInstancesModel(...) InstancesModel {
+    m := InstancesModel{
+        // ... existing init ...
+        showLTColumn: true, // visible by default
+    }
+    return m
+}
+```
+
+### 5.3 SetTemplateInfo method
+
+This is the ONLY entry point for Phase 2 data. It does NOT mutate instances or filtered slices.
+
+```go
+func (m *InstancesModel) SetTemplateInfo(info map[string]awsClient.LaunchTemplateInfo) {
+    m.templateInfo = info
+    m.ltResolved = true
+}
+```
+
+### 5.4 Column width
+
+```go
+const colWidthLT = 14
+
+func (m *InstancesModel) fixedTotal() int {
+    total := colWidthCheckbox + colWidthName + colWidthInstanceID + colWidthIP + colWidthAZ + colWidthType
+    if m.showLTColumn {
+        total += colWidthLT
+    }
+    return total
+}
+```
+
+`asgColWidth()` uses `m.fixedTotal()` instead of the constant.
+
+### 5.5 Toggle with 't' key
+
+```go
+case "t":
+    m.showLTColumn = !m.showLTColumn
+    return m, nil
+```
+
+### 5.6 formatLTVersion helper (reads side map, no mutation)
+
+```go
+func (m *InstancesModel) formatLTVersion(inst awsClient.EC2Instance) string {
+    if inst.LaunchTemplateID == "" {
+        return "-"
+    }
+    ver := "v" + inst.LaunchTemplateVersion
+    if !m.ltResolved {
+        return ver + " ..."
+    }
+    info, ok := m.templateInfo[inst.LaunchTemplateID]
+    if !ok {
+        return ver + " ?"
+    }
+    if info.Deleted {
+        return ver + " [DEL]"
+    }
+    latest := strconv.FormatInt(info.LatestVersion, 10)
+    if inst.LaunchTemplateVersion == latest {
+        return ver
+    }
+    return ver + "/v" + latest + " !"
+}
+```
+
+### 5.7 Drift count in status bar
+
+```go
+func (m *InstancesModel) driftCount() int {
+    if !m.ltResolved || m.templateInfo == nil {
+        return 0
+    }
+    count := 0
+    for _, inst := range m.filtered {
+        if inst.LaunchTemplateID == "" {
+            continue
+        }
+        info, ok := m.templateInfo[inst.LaunchTemplateID]
+        if !ok || info.Deleted {
+            continue
+        }
+        latest := strconv.FormatInt(info.LatestVersion, 10)
+        if inst.LaunchTemplateVersion != latest {
+            count++
+        }
+    }
+    return count
+}
+```
+
+### 5.8 Sort field — drifted-first, then template name
+
+```go
+instSortLT // NEW — sorts drifted instances first, then by template name
+
+func (m *InstancesModel) isStale(inst awsClient.EC2Instance) bool {
+    if inst.LaunchTemplateID == "" || !m.ltResolved || m.templateInfo == nil {
+        return false
+    }
+    info, ok := m.templateInfo[inst.LaunchTemplateID]
+    if !ok || info.Deleted {
+        return false
+    }
+    return inst.LaunchTemplateVersion != strconv.FormatInt(info.LatestVersion, 10)
+}
+```
+
+### 5.9 Search includes template name from side map
+
+```go
+if m.ltResolved && m.templateInfo != nil {
+    if info, ok := m.templateInfo[inst.LaunchTemplateID]; ok {
+        fields = append(fields, info.Name)
+    }
+}
+```
+
+### 5.10 Conditional column rendering in View()
+
+Header and data rows conditionally include the LT column based on `m.showLTColumn`. When hidden, `fixedTotal()` excludes `colWidthLT`, giving full width back to the ASG column.
+
+---
+
+## Step 6: Help Keys
+
+Add `t` key to help text: `"t          Toggle Launch Template column"`
+
+---
+
+## Step 7: Testing
+
+| Test | File | Coverage |
+|------|------|----------|
+| parseInstance with all 4 tags | `internal/aws/ec2_test.go` | Tag extraction, early-exit |
+| parseInstance without LT tags | `internal/aws/ec2_test.go` | Graceful absence |
+| formatLTVersion all states | `internal/tui/instances_test.go` | `-`, `v3 ...`, `v3`, `v3/v5 !`, `v3 [DEL]`, `v3 ?` |
+| driftCount | `internal/tui/instances_test.go` | Zero drift, mixed, no templates |
+| FetchLaunchTemplateVersions | `internal/aws/ec2_test.go` | Empty input, normal, deleted, pagination |
+| Search with template name | `internal/tui/instances_test.go` | Side map lookup during search |
+
+---
+
+## Implementation Order
+
+| # | Task | Files | Est. LOC | Dependencies |
+|---|------|-------|----------|--------------|
+| 1 | Extend EC2Instance (2 fields) | `internal/aws/ec2.go` | ~5 | None |
+| 2 | Update parseInstance() | `internal/aws/ec2.go` | ~15 | Step 1 |
+| 3 | Add LaunchTemplateInfo + fetch functions | `internal/aws/ec2.go` | ~100 | Step 1 |
+| 4 | Message type + Phase 2 wiring | `internal/tui/ec2_controller.go` | ~40 | Steps 1-3 |
+| 5 | InstancesModel: side map, toggle, column, sort, search, status | `internal/tui/instances.go` | ~120 | Steps 1, 4 |
+| 6 | Help text update | `internal/tui/instances.go` | ~5 | Step 5 |
+| 7 | Unit tests | `internal/aws/ec2_test.go`, `internal/tui/instances_test.go` | ~150 | Steps 1-6 |
+| **Total** | | | **~435** | |
+
+---
+
+## Files Modified Summary
+
+| File | Changes |
+|------|---------|
+| `internal/aws/ec2.go` | Add 2 fields to EC2Instance. Update parseInstance() (2→4 tags). Add LaunchTemplateInfo type, FetchLaunchTemplateVersions(), FetchLaunchTemplateVersionsMultiRegion(). |
+| `internal/tui/ec2_controller.go` | Add LaunchTemplateVersionsMsg type. Add cancelLT field. Trigger Phase 2 on InstancesLoadedMsg. Handle LaunchTemplateVersionsMsg before generic dispatch. Cancel on GoBack. |
+| `internal/tui/instances.go` | Add templateInfo map, ltResolved, showLTColumn fields. Add SetTemplateInfo(), formatLTVersion(), driftCount(), isStale(), fixedTotal() methods. Update asgColWidth(). Add 't' key handler. Update View() conditionally. Add colWidthLT, instSortLT. Update instanceMatches(). |
+| `internal/aws/ec2_test.go` | **New** — parseInstance tag tests, FetchLaunchTemplateVersions tests. |
+| `internal/tui/instances_test.go` | **New** — formatLTVersion tests, driftCount tests, search match tests. |
+
+---
+
+## Risk Mitigations
+
+| Risk | Mitigation |
+|------|------------|
+| Dual-slice mutation bug | Template info in side map, NOT on EC2Instance. No slice mutation. |
+| Terminal width overflow | 14-char column with 't' toggle. fixedTotal() is dynamic. |
+| Value-receiver copy issue | LaunchTemplateVersionsMsg handled BEFORE generic dispatch. SetTemplateInfo via pointer. |
+| Phase 2 goroutine leak | Context cancellation via cancelLT on GoBack. 30s timeout on API calls. |
+| IAM permission missing | Phase 2 non-fatal. UI shows "?" with one-time status bar warning. |
+| Deleted templates | Pre-populated as Deleted=true. Found ones overwrite. UI shows "v3 [DEL]". |
+| Sort uses string comparison | Sort uses stale-first grouping + template name, not formatted string. |
+| Cache staleness | 5-minute TTL. Refresh key clears cache. |
+| Cursor preservation | SetTemplateInfo() only sets map/flag. No re-sort or re-filter. Cursor unaffected. |
+| parseInstance performance | Early-exit at found >= 4 with default continue. Negligible for typical tag counts. |
+
+---
+
+## Devil's Advocate Review Findings (Resolved)
+
+| # | Issue | Severity | Resolution |
+|---|-------|----------|------------|
+| 1 | Terminal width overflow on < 140 col terminals | Critical | colWidthLT=14, fixedTotal() method, 't' toggle |
+| 2 | Dual-slice mutation race condition | Critical | Side map on InstancesModel, not struct fields |
+| 3 | Filtered slice staleness on async update | High | SetTemplateInfo() sets map only, no slice mutation |
+| 4 | Message dispatch ordering (value-receiver) | High | Handle before generic dispatch in EC2Controller |
+| 5 | Per-region API calls missing | High | FetchLaunchTemplateVersionsMultiRegion groups by region |
+| 6 | Goroutine leak on navigation | High | cancelLT context, cancelled on GoBack |
+| 7 | IAM permissions undocumented | High | Graceful degradation with status bar warning |
+| 8 | Deleted templates unhandled | Medium | Deleted flag, "v3 [DEL]" indicator |
+| 9 | Sort by LT used string comparison | Medium | Stale-first grouping + template name |
+| 10 | Cache staleness in long sessions | Medium | 5-minute TTL, refresh clears cache |

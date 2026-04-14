@@ -30,6 +30,9 @@ type EC2Controller struct {
 	// sshInstances holds the selection when the user confirms SSH.
 	sshInstances []awsClient.EC2Instance
 
+	// cancelLT cancels the Phase 2 launch template version fetch.
+	cancelLT context.CancelFunc
+
 	width, height int
 }
 
@@ -39,6 +42,27 @@ const (
 	ec2StateLoading   ec2CtrlState = iota
 	ec2StateInstances
 )
+
+// LaunchTemplateVersionsMsg carries resolved template version info
+// from the Phase 2 background fetch.
+type LaunchTemplateVersionsMsg struct {
+	Info   map[string]awsClient.LaunchTemplateInfo
+	Errors []error
+}
+
+// FetchLTDetailMsg is sent by InstancesModel to request a detail fetch.
+type FetchLTDetailMsg struct {
+	TemplateID string
+	Version    string
+	Region     string
+}
+
+// LaunchTemplateDetailMsg carries the full template configuration.
+type LaunchTemplateDetailMsg struct {
+	CacheKey string
+	Detail   *awsClient.LaunchTemplateDetail
+	Err      error
+}
 
 // NewEC2Controller creates an EC2Controller that immediately starts
 // fetching instances.
@@ -72,6 +96,20 @@ func (c *EC2Controller) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		c.state = ec2StateInstances
 		c.instances = NewInstancesModel(msg.Instances, msg.Errors, c.config)
 		c.instances.SetSize(c.width, c.height)
+		// Phase 2: fetch launch template latest versions in background.
+		return c, c.fetchLaunchTemplateVersions(msg.Instances)
+
+	case LaunchTemplateVersionsMsg:
+		// Handle BEFORE generic dispatch to avoid value-receiver copy issue.
+		c.instances.SetTemplateInfo(msg.Info, msg.Errors)
+		return c, nil
+
+	case FetchLTDetailMsg:
+		// Intercept and fire async fetch.
+		return c, c.fetchLTDetail(msg.TemplateID, msg.Version, msg.Region)
+
+	case LaunchTemplateDetailMsg:
+		c.instances.SetLTDetail(msg.CacheKey, msg.Detail, msg.Err)
 		return c, nil
 
 	case RefreshInstancesMsg:
@@ -85,6 +123,9 @@ func (c *EC2Controller) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case GoBackMsg:
 		if c.state == ec2StateInstances {
+			if c.cancelLT != nil {
+				c.cancelLT()
+			}
 			c.done = true
 			return c, nil
 		}
@@ -140,9 +181,9 @@ func (c *EC2Controller) HelpKeys() string {
 		return "ctrl+c quit"
 	}
 	if c.instances.singleSelect {
-		return "↑↓ navigate | ←→ pages | enter select | s sort | / search | r refresh | esc back | q quit"
+		return "↑↓ navigate | ←→ pages | enter select | s sort | / search | d LT detail | esc back | q quit"
 	}
-	return "↑↓ navigate | ←→ pages | space select | ctrl+a all | enter SSH | s sort | / search | r refresh | esc back | q quit"
+	return "↑↓ navigate | ←→ pages | space select | ctrl+a all | enter SSH | s sort | / search | d LT detail | r refresh | esc back | q quit"
 }
 
 func (c *EC2Controller) fetchInstances() tea.Cmd {
@@ -155,5 +196,27 @@ func (c *EC2Controller) fetchInstances() tea.Cmd {
 		ctx := context.Background()
 		instances, errs := awsClient.FetchInstances(ctx, pool, regions)
 		return InstancesLoadedMsg{Instances: instances, Errors: errs}
+	}
+}
+
+func (c *EC2Controller) fetchLaunchTemplateVersions(instances []awsClient.EC2Instance) tea.Cmd {
+	pool := c.pool
+	ctx, cancel := context.WithCancel(context.Background())
+	c.cancelLT = cancel
+	return func() tea.Msg {
+		defer cancel()
+		info, errs := awsClient.FetchLaunchTemplateVersionsMultiRegion(ctx, pool, instances)
+		return LaunchTemplateVersionsMsg{Info: info, Errors: errs}
+	}
+}
+
+func (c *EC2Controller) fetchLTDetail(templateID, version, region string) tea.Cmd {
+	pool := c.pool
+	cacheKey := templateID + ":" + version
+	return func() tea.Msg {
+		ctx := context.Background()
+		client := pool.GetEC2Client(region)
+		detail, err := awsClient.FetchLaunchTemplateDetail(ctx, client, templateID, version)
+		return LaunchTemplateDetailMsg{CacheKey: cacheKey, Detail: detail, Err: err}
 	}
 }

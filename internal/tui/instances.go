@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +24,7 @@ const (
 	colWidthAZ         = 16
 	colWidthType       = 14
 	colWidthCheckbox   = 4
+	colWidthLT         = 14 // Launch Template version column
 	colFixedTotal      = colWidthCheckbox + colWidthName + colWidthInstanceID + colWidthIP + colWidthAZ + colWidthType
 )
 
@@ -36,6 +38,7 @@ const (
 	instModeNormal     instInputMode = iota
 	instModeSearching
 	instModeSortSelect
+	instModeLTDetail
 )
 
 // instSortField identifies which column to sort by.
@@ -48,6 +51,7 @@ const (
 	instSortIP
 	instSortAZ
 	instSortType
+	instSortLT
 	instSortASG
 )
 
@@ -60,6 +64,7 @@ var instSortColumns = []struct {
 	{"IP", instSortIP},
 	{"AZ", instSortAZ},
 	{"Type", instSortType},
+	{"LT", instSortLT},
 	{"ASG", instSortASG},
 }
 
@@ -84,6 +89,16 @@ type InstancesModel struct {
 	sortField  instSortField
 	sortAsc    bool
 	sortCursor int // cursor within sort selector
+
+	// Launch template version info (populated async by Phase 2).
+	templateInfo    map[string]awsClient.LaunchTemplateInfo  // keyed by template ID
+	ltResolved      bool                                     // true once Phase 2 completes
+	ltError         string                                   // persistent LT fetch error
+	ltDetailCache   map[string]*awsClient.LaunchTemplateDetail // key: "templateID:version"
+	ltDetailLoading bool
+	ltDetailError   string
+	showUserData    bool // toggled with 'u' in detail view
+	detailScroll    int  // scroll offset for detail view
 }
 
 func NewInstancesModel(instances []awsClient.EC2Instance, errors []error, cfg *config.Config) InstancesModel {
@@ -95,7 +110,7 @@ func NewInstancesModel(instances []awsClient.EC2Instance, errors []error, cfg *c
 	copy(filtered, instances)
 
 	return InstancesModel{
-		instances:   instances,
+		instances:    instances,
 		filtered:    filtered,
 		selected:    make(map[string]bool),
 		searchInput: ti,
@@ -113,11 +128,42 @@ func (m *InstancesModel) SetSize(w, h int) {
 	m.height = h
 }
 
+// SetTemplateInfo sets the resolved launch template version info from
+// Phase 2. This is the ONLY entry point for async template data — it
+// does NOT mutate instances or filtered slices. Errors from the API
+// are stored persistently (not cleared on keypress).
+func (m *InstancesModel) SetTemplateInfo(info map[string]awsClient.LaunchTemplateInfo, errs []error) {
+	m.templateInfo = info
+	m.ltResolved = true
+	if len(errs) > 0 {
+		m.ltError = fmt.Sprintf("⚠ LT lookup failed: %v", errs[0])
+	}
+}
+
+// SetLTDetail stores the fetched launch template detail in the cache.
+func (m *InstancesModel) SetLTDetail(cacheKey string, detail *awsClient.LaunchTemplateDetail, err error) {
+	m.ltDetailLoading = false
+	if err != nil {
+		m.ltDetailError = err.Error()
+		return
+	}
+	if m.ltDetailCache == nil {
+		m.ltDetailCache = make(map[string]*awsClient.LaunchTemplateDetail)
+	}
+	m.ltDetailCache[cacheKey] = detail
+	m.ltDetailError = ""
+}
+
+// fixedTotal returns the total fixed column width including the LT column.
+func (m *InstancesModel) fixedTotal() int {
+	return colFixedTotal + colWidthLT
+}
+
 func (m *InstancesModel) helpKeys() string {
 	if m.singleSelect {
-		return "↑↓ navigate | ←→ pages | enter select | s sort | / search | esc back | q quit"
+		return "↑↓ navigate | ←→ pages | enter select | s sort | / search | d LT detail | esc back | q quit"
 	}
-	return "↑↓ navigate | ←→ pages | space select | ctrl+a all | enter SSH | s sort | / search | r refresh | esc back | q quit"
+	return "↑↓ navigate | ←→ pages | space select | ctrl+a all | enter SSH | s sort | / search | d LT detail | r refresh | esc back | q quit"
 }
 
 func (m InstancesModel) instTotalPages() int {
@@ -138,7 +184,7 @@ func (m InstancesModel) instPageEnd() int {
 }
 
 func (m *InstancesModel) asgColWidth() int {
-	w := m.width - colFixedTotal - 2
+	w := m.width - m.fixedTotal() - 2
 	if w < 10 {
 		return 10
 	}
@@ -164,6 +210,30 @@ func (m InstancesModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateSearching(msg)
 		case instModeSortSelect:
 			return m.updateSortSelect(msg)
+		case instModeLTDetail:
+			switch msg.String() {
+			case "u":
+				m.showUserData = !m.showUserData
+				m.detailScroll = 0
+			case "up", "k":
+				if m.detailScroll > 0 {
+					m.detailScroll--
+				}
+			case "down", "j":
+				m.detailScroll++
+			case "pgup":
+				m.detailScroll -= 10
+				if m.detailScroll < 0 {
+					m.detailScroll = 0
+				}
+			case "pgdown":
+				m.detailScroll += 10
+			case "esc", "d", "enter", "q":
+				m.mode = instModeNormal
+				m.showUserData = false
+				m.detailScroll = 0
+			}
+			return m, nil
 		default:
 			return m.updateNormal(msg)
 		}
@@ -312,6 +382,31 @@ func (m InstancesModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleEnter()
 	case "r":
 		return m, func() tea.Msg { return RefreshInstancesMsg{} }
+	case "d":
+		if len(m.filtered) > 0 && m.filtered[m.cursor].LaunchTemplateID != "" {
+			inst := m.filtered[m.cursor]
+			m.mode = instModeLTDetail
+			m.ltDetailError = ""
+			m.detailScroll = 0
+			m.showUserData = false
+			cacheKey := inst.LaunchTemplateID + ":" + inst.LaunchTemplateVersion
+			if m.ltDetailCache != nil {
+				if _, ok := m.ltDetailCache[cacheKey]; ok {
+					return m, nil // already cached
+				}
+			}
+			// Fire async fetch.
+			m.ltDetailLoading = true
+			return m, func() tea.Msg {
+				return FetchLTDetailMsg{
+					TemplateID: inst.LaunchTemplateID,
+					Version:    inst.LaunchTemplateVersion,
+					Region:     inst.Region,
+				}
+			}
+		} else if len(m.filtered) > 0 {
+			m.statusMsg = "This instance has no launch template."
+		}
 	}
 
 	return m, nil
@@ -348,6 +443,87 @@ func (m InstancesModel) handleEnter() (tea.Model, tea.Cmd) {
 	}
 }
 
+// ── Launch Template helpers ──────────────────────────────────────────────
+
+// formatLTVersion renders the launch template version cell content.
+// Reads from the side map at render time — no instance mutation.
+func (m *InstancesModel) formatLTVersion(inst awsClient.EC2Instance) string {
+	if inst.LaunchTemplateID == "" {
+		return "-"
+	}
+
+	ver := "v" + inst.LaunchTemplateVersion
+
+	if !m.ltResolved {
+		return ver + " ..."
+	}
+
+	info, ok := m.templateInfo[inst.LaunchTemplateID]
+	if !ok {
+		return ver + " ?"
+	}
+
+	if info.Deleted {
+		return ver + " [DEL]"
+	}
+
+	latest := strconv.FormatInt(info.LatestVersion, 10)
+	if inst.LaunchTemplateVersion == latest {
+		return ver
+	}
+
+	return ver + "/v" + latest + " !"
+}
+
+// isStale returns true if the instance's launch template version is
+// behind the latest version.
+func (m *InstancesModel) isStale(inst awsClient.EC2Instance) bool {
+	if inst.LaunchTemplateID == "" || !m.ltResolved || m.templateInfo == nil {
+		return false
+	}
+	info, ok := m.templateInfo[inst.LaunchTemplateID]
+	if !ok || info.Deleted {
+		return false
+	}
+	return inst.LaunchTemplateVersion != strconv.FormatInt(info.LatestVersion, 10)
+}
+
+// driftCount returns the number of filtered instances with stale launch
+// template versions.
+func (m *InstancesModel) driftCount() int {
+	if !m.ltResolved || m.templateInfo == nil {
+		return 0
+	}
+	count := 0
+	for _, inst := range m.filtered {
+		if m.isStale(inst) {
+			count++
+		}
+	}
+	return count
+}
+
+// hasAnyLaunchTemplate returns true if any instance has a launch template ID.
+func (m *InstancesModel) hasAnyLaunchTemplate() bool {
+	for _, inst := range m.instances {
+		if inst.LaunchTemplateID != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// ltTemplateName returns the template name for an instance from the side map.
+func (m *InstancesModel) ltTemplateName(inst awsClient.EC2Instance) string {
+	if m.templateInfo == nil || inst.LaunchTemplateID == "" {
+		return ""
+	}
+	if info, ok := m.templateInfo[inst.LaunchTemplateID]; ok {
+		return info.Name
+	}
+	return ""
+}
+
 // ── Sort ───────────────────────────────────────────────────────────────────
 
 func (m *InstancesModel) sortAndPreserveCursor() {
@@ -382,6 +558,21 @@ func (m *InstancesModel) sortInstances() {
 			va, vb = a.AvailabilityZone, b.AvailabilityZone
 		case instSortType:
 			va, vb = a.InstanceType, b.InstanceType
+		case instSortLT:
+			// Sort by stale status first (drifted before current), then by template name.
+			aStale := m.isStale(a)
+			bStale := m.isStale(b)
+			if aStale != bStale {
+				c := 1
+				if aStale {
+					c = -1
+				}
+				if !asc {
+					c = -c
+				}
+				return c
+			}
+			va, vb = m.ltTemplateName(a), m.ltTemplateName(b)
 		case instSortASG:
 			va, vb = a.ASGName, b.ASGName
 		}
@@ -483,6 +674,12 @@ func (m *InstancesModel) instanceMatches(inst awsClient.EC2Instance, query strin
 		inst.Name, inst.InstanceID, inst.IPAddress,
 		inst.AvailabilityZone, inst.InstanceType, inst.ASGName,
 	}
+	// Include template name from side map if resolved.
+	if m.ltResolved && m.templateInfo != nil {
+		if info, ok := m.templateInfo[inst.LaunchTemplateID]; ok {
+			fields = append(fields, info.Name)
+		}
+	}
 	for _, f := range fields {
 		if strings.Contains(strings.ToLower(f), query) {
 			return true
@@ -524,6 +721,142 @@ func (m InstancesModel) View() string {
 		b.WriteString("\n")
 	}
 
+	// Launch Template detail overlay.
+	if m.mode == instModeLTDetail && m.cursor < len(m.filtered) {
+		inst := m.filtered[m.cursor]
+		b.WriteString("\n")
+		b.WriteString(activeItemStyle.Render("  Launch Template Details") + "\n")
+
+		sep := "  ─────────────────────────────────────────────────"
+		b.WriteString(helpStyle.Render(sep) + "\n")
+
+		row := func(label, value string) {
+			fmt.Fprintf(&b, "  %-24s %s\n", activeItemStyle.Render(label), value)
+		}
+		warnRow := func(label, value string) {
+			fmt.Fprintf(&b, "  %-24s %s\n", activeItemStyle.Render(label), warningStyle.Render(value))
+		}
+
+		row("Instance:", inst.Name+" ("+inst.InstanceID+")")
+		row("Template ID:", inst.LaunchTemplateID)
+		row("Launched Version:", "v"+inst.LaunchTemplateVersion)
+
+		// Show drift info from Phase 2 metadata.
+		if m.ltResolved && m.templateInfo != nil {
+			if info, ok := m.templateInfo[inst.LaunchTemplateID]; ok && !info.Deleted {
+				row("Template Name:", info.Name)
+				row("Latest Version:", "v"+strconv.FormatInt(info.LatestVersion, 10))
+				if m.isStale(inst) {
+					warnRow("Drift Status:", "DRIFTED — instance is behind latest")
+				} else {
+					fmt.Fprintf(&b, "  %-24s %s\n", activeItemStyle.Render("Drift Status:"), selectedStyle.Render("Current"))
+				}
+			}
+		}
+
+		// Show full configuration from detail cache.
+		cacheKey := inst.LaunchTemplateID + ":" + inst.LaunchTemplateVersion
+		detail, cached := m.ltDetailCache[cacheKey]
+
+		if m.ltDetailLoading && !cached {
+			b.WriteString("\n")
+			b.WriteString(helpStyle.Render("  Loading template configuration...") + "\n")
+		} else if m.ltDetailError != "" && !cached {
+			b.WriteString("\n")
+			warnRow("Config Error:", m.ltDetailError)
+		} else if cached && detail != nil {
+			b.WriteString("\n")
+			b.WriteString(activeItemStyle.Render("  Template Configuration (v"+inst.LaunchTemplateVersion+")") + "\n")
+			b.WriteString(helpStyle.Render(sep) + "\n")
+
+			if detail.ImageID != "" {
+				row("AMI:", detail.ImageID)
+			}
+			if detail.InstanceType != "" {
+				row("Instance Type:", detail.InstanceType)
+			}
+			if detail.KeyName != "" {
+				row("Key Pair:", detail.KeyName)
+			}
+			if detail.IAMInstanceProfile != "" {
+				row("IAM Profile:", detail.IAMInstanceProfile)
+			}
+			row("EBS Optimized:", boolYesNo(detail.EBSOptimized))
+			row("Monitoring:", boolYesNo(detail.Monitoring))
+			row("IMDSv2 Required:", boolYesNo(detail.MetadataV2Required))
+			row("Termination Protect:", boolYesNo(detail.TerminationProtection))
+
+			if len(detail.SecurityGroupIDs) > 0 {
+				row("Security Groups:", strings.Join(detail.SecurityGroupIDs, ", "))
+			}
+			if len(detail.BlockDevices) > 0 {
+				for i, bd := range detail.BlockDevices {
+					if i == 0 {
+						row("Block Devices:", bd)
+					} else {
+						fmt.Fprintf(&b, "  %-24s %s\n", "", bd)
+					}
+				}
+			}
+			if len(detail.NetworkInterfaces) > 0 {
+				for i, ni := range detail.NetworkInterfaces {
+					if i == 0 {
+						row("Network Interfaces:", ni)
+					} else {
+						fmt.Fprintf(&b, "  %-24s %s\n", "", ni)
+					}
+				}
+			}
+			if detail.UserDataPresent {
+				if m.showUserData {
+					row("User Data:", "Press u to hide")
+					b.WriteString("\n")
+					// Render user data content with indentation.
+					for _, line := range strings.Split(detail.UserData, "\n") {
+						b.WriteString("    " + line + "\n")
+					}
+					b.WriteString("\n")
+				} else {
+					row("User Data:", "Present (press u to show)")
+				}
+			}
+			if detail.VersionDescription != "" {
+				row("Version Description:", detail.VersionDescription)
+			}
+			if detail.CreatedBy != "" {
+				row("Created By:", detail.CreatedBy)
+			}
+			if detail.CreateTime != "" {
+				row("Created At:", detail.CreateTime)
+			}
+		}
+
+		b.WriteString(helpStyle.Render(sep) + "\n")
+		b.WriteString(helpStyle.Render("  u toggle user data | ↑↓ scroll | esc/d/enter to close") + "\n")
+		b.WriteString("\n")
+
+		// Apply scroll to the detail content.
+		content := b.String()
+		lines := strings.Split(content, "\n")
+		viewHeight := m.height - 2 // leave room for chrome
+		if viewHeight < 5 {
+			viewHeight = 5
+		}
+		// Clamp scroll offset.
+		maxScroll := len(lines) - viewHeight
+		if maxScroll < 0 {
+			maxScroll = 0
+		}
+		if m.detailScroll > maxScroll {
+			m.detailScroll = maxScroll
+		}
+		end := m.detailScroll + viewHeight
+		if end > len(lines) {
+			end = len(lines)
+		}
+		return strings.Join(lines[m.detailScroll:end], "\n")
+	}
+
 	// Search bar.
 	if m.mode == instModeSearching {
 		b.WriteString("  " + renderSearchBox(m.searchInput.View()))
@@ -536,6 +869,11 @@ func (m InstancesModel) View() string {
 		b.WriteString("\n")
 	}
 
+	if m.ltError != "" {
+		b.WriteString(warningStyle.Render("  " + m.ltError))
+		b.WriteString("\n")
+	}
+
 	if m.statusMsg != "" {
 		b.WriteString(warningStyle.Render("  "+m.statusMsg) + "\n")
 	}
@@ -543,20 +881,25 @@ func (m InstancesModel) View() string {
 	asgWidth := m.asgColWidth()
 
 	// Header row with sort indicators.
-	header := fmt.Sprintf("  %-*s %-*s %-*s %-*s %-*s %-*s %-*s",
+	ltHeader := m.instSortHeader(instSortLT, "LT Version")
+	if !m.ltResolved && m.hasAnyLaunchTemplate() {
+		ltHeader = m.instSortHeader(instSortLT, "LT Ver...")
+	}
+	header := fmt.Sprintf("  %-*s %-*s %-*s %-*s %-*s %-*s %-*s %-*s",
 		colWidthCheckbox, "",
 		colWidthName, m.instSortHeader(instSortName, "Name"),
 		colWidthInstanceID, m.instSortHeader(instSortID, "Instance ID"),
 		colWidthIP, m.instSortHeader(instSortIP, "IP Address"),
 		colWidthAZ, m.instSortHeader(instSortAZ, "AZ"),
 		colWidthType, m.instSortHeader(instSortType, "Type"),
+		colWidthLT, ltHeader,
 		asgWidth, m.instSortHeader(instSortASG, "ASG"),
 	)
 	b.WriteString(tableHeaderStyle.Render(header))
 	b.WriteString("\n")
 
 	// Separator.
-	sepLen := colWidthCheckbox + colWidthName + colWidthInstanceID + colWidthIP + colWidthAZ + colWidthType + asgWidth + 6
+	sepLen := m.fixedTotal() + asgWidth + 7
 	if sepLen > m.width-2 && m.width > 4 {
 		sepLen = m.width - 2
 	}
@@ -590,6 +933,7 @@ func (m InstancesModel) View() string {
 		ip := truncate(inst.IPAddress, colWidthIP)
 		az := truncate(inst.AvailabilityZone, colWidthAZ)
 		itype := truncate(inst.InstanceType, colWidthType)
+		ltVer := truncate(m.formatLTVersion(inst), colWidthLT)
 		asg := truncate(inst.ASGName, asgWidth)
 
 		prefix := "  "
@@ -597,13 +941,14 @@ func (m InstancesModel) View() string {
 			prefix = activeItemStyle.Render("▸ ")
 		}
 
-		row := fmt.Sprintf("%s %-*s %-*s %-*s %-*s %-*s %-*s",
+		row := fmt.Sprintf("%s %-*s %-*s %-*s %-*s %-*s %-*s %-*s",
 			checkbox,
 			colWidthName, name,
 			colWidthInstanceID, iid,
 			colWidthIP, ip,
 			colWidthAZ, az,
 			colWidthType, itype,
+			colWidthLT, ltVer,
 			asgWidth, asg,
 		)
 
@@ -672,8 +1017,13 @@ func (m InstancesModel) instRenderPagination() string {
 		selectedInfo = fmt.Sprintf("%d selected | ", m.selectedCount())
 	}
 
-	stats := fmt.Sprintf("  %s%spage %d/%d | %d total%s | fetched %s ago",
-		dots.String(), selectedInfo, m.page+1, total, len(m.instances), sortInfo, age,
+	ltInfo := ""
+	if dc := m.driftCount(); dc > 0 {
+		ltInfo = fmt.Sprintf(" | %d drifted", dc)
+	}
+
+	stats := fmt.Sprintf("  %s%spage %d/%d | %d total%s%s | fetched %s ago",
+		dots.String(), selectedInfo, m.page+1, total, len(m.instances), sortInfo, ltInfo, age,
 	)
 	return statusBarStyle.Render(stats)
 }
@@ -690,4 +1040,11 @@ func truncate(s string, maxLen int) string {
 		return s[:maxLen]
 	}
 	return s[:maxLen-3] + "..."
+}
+
+func boolYesNo(b bool) string {
+	if b {
+		return "Yes"
+	}
+	return "No"
 }
