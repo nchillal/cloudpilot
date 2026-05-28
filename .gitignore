@@ -1,0 +1,15 @@
+# IDE / editor / agent noise
+.idea/
+.vscode/
+.claude/
+*.swp
+*.swo
+*~
+
+# Build artifacts
+/cloudpilot
+*.test
+*.out
+
+# OS
+.DS_Store
