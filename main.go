@@ -15,7 +15,7 @@ func main() {
 	cfg := config.Load()
 
 	app := tui.NewAppModel(cfg)
-	p := tea.NewProgram(app, tea.WithAltScreen())
+	p := tea.NewProgram(app, tea.WithAltScreen(), tea.WithMouseCellMotion())
 
 	finalModel, err := p.Run()
 	if err != nil {

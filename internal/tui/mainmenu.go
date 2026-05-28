@@ -13,6 +13,7 @@ type MainMenuModel struct {
 	labels   []string
 	cursor   int
 	selected string
+	pendingG bool
 }
 
 // NewMainMenuModel creates a MainMenuModel with the default menu items.
@@ -62,9 +63,20 @@ func (m MainMenuModel) Init() tea.Cmd {
 func (m MainMenuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
+		wasG := m.pendingG
+		m.pendingG = false
+
 		switch msg.String() {
 		case "q", "ctrl+c":
 			return m, tea.Quit
+		case "g":
+			if wasG {
+				m.cursor = 0
+			} else {
+				m.pendingG = true
+			}
+		case "G":
+			m.cursor = len(m.choices) - 1
 		case "up", "k":
 			if m.cursor > 0 {
 				m.cursor--

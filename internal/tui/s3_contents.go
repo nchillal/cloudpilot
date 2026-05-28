@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/dustin/go-humanize"
@@ -26,19 +27,32 @@ type S3ContentsModel struct {
 	prefixStack       []string
 	currentPrefix     string
 	objects           []awsClient.S3Object
+	filtered          []awsClient.S3Object
 	continuationToken *string
 	cursor            int
 	width, height     int
+	searchInput       textinput.Model
+	searching         bool
+	pendingG          bool
 }
 
 // NewS3ContentsModel creates a contents browser for the given bucket and prefix.
 func NewS3ContentsModel(bucketName, region, prefix string, result awsClient.S3ListResult) S3ContentsModel {
+	ti := textinput.New()
+	ti.Placeholder = "Search objects..."
+	ti.CharLimit = 128
+
+	filtered := make([]awsClient.S3Object, len(result.Objects))
+	copy(filtered, result.Objects)
+
 	m := S3ContentsModel{
 		bucketName:        bucketName,
 		region:            region,
 		currentPrefix:     prefix,
 		objects:           result.Objects,
+		filtered:          filtered,
 		continuationToken: result.ContinuationToken,
+		searchInput:       ti,
 	}
 	return m
 }
@@ -47,6 +61,7 @@ func NewS3ContentsModel(bucketName, region, prefix string, result awsClient.S3Li
 func (m *S3ContentsModel) AppendResults(result awsClient.S3ListResult) {
 	m.objects = append(m.objects, result.Objects...)
 	m.continuationToken = result.ContinuationToken
+	m.applyFilter()
 }
 
 // NavigateInto pushes the current prefix onto the stack and sets the new prefix.
@@ -55,7 +70,11 @@ func (m *S3ContentsModel) NavigateInto(prefix string) {
 	m.currentPrefix = prefix
 	m.cursor = 0
 	m.objects = nil
+	m.filtered = nil
 	m.continuationToken = nil
+	m.searching = false
+	m.searchInput.SetValue("")
+	m.searchInput.Blur()
 }
 
 // NavigateUp pops the prefix stack and returns the parent prefix.
@@ -69,7 +88,11 @@ func (m *S3ContentsModel) NavigateUp() string {
 	m.currentPrefix = parent
 	m.cursor = 0
 	m.objects = nil
+	m.filtered = nil
 	m.continuationToken = nil
+	m.searching = false
+	m.searchInput.SetValue("")
+	m.searchInput.Blur()
 	return parent
 }
 
@@ -79,16 +102,47 @@ func (m *S3ContentsModel) SetSize(w, h int) {
 	m.height = h
 }
 
-// Update handles keyboard input for the contents view.
+// Update handles keyboard and mouse input for the contents view.
 func (m S3ContentsModel) Update(msg tea.Msg) (S3ContentsModel, tea.Cmd) {
+	if mouseMsg, ok := msg.(tea.MouseMsg); ok {
+		totalRows := m.totalRows()
+		switch mouseMsg.Type {
+		case tea.MouseWheelUp:
+			if m.cursor > 0 {
+				m.cursor--
+			}
+		case tea.MouseWheelDown:
+			if m.cursor < totalRows-1 {
+				m.cursor++
+			}
+		}
+		return m, nil
+	}
+
 	keyMsg, ok := msg.(tea.KeyMsg)
 	if !ok {
 		return m, nil
 	}
 
+	if m.searching {
+		return m.updateSearching(keyMsg)
+	}
+
 	totalRows := m.totalRows()
+	wasG := m.pendingG
+	m.pendingG = false
 
 	switch keyMsg.String() {
+	case "g":
+		if wasG {
+			m.cursor = 0
+		} else {
+			m.pendingG = true
+		}
+	case "G":
+		if totalRows > 0 {
+			m.cursor = totalRows - 1
+		}
 	case "up", "k":
 		if m.cursor > 0 {
 			m.cursor--
@@ -97,6 +151,10 @@ func (m S3ContentsModel) Update(msg tea.Msg) (S3ContentsModel, tea.Cmd) {
 		if m.cursor < totalRows-1 {
 			m.cursor++
 		}
+	case "/":
+		m.searching = true
+		m.searchInput.Focus()
+		return m, textinput.Blink
 	case "enter":
 		row := m.rowAtCursor()
 		if row == nil {
@@ -126,6 +184,37 @@ func (m S3ContentsModel) Update(msg tea.Msg) (S3ContentsModel, tea.Cmd) {
 	return m, nil
 }
 
+func (m S3ContentsModel) updateSearching(msg tea.KeyMsg) (S3ContentsModel, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.searching = false
+		m.searchInput.Blur()
+		m.searchInput.SetValue("")
+		m.applyFilter()
+		m.cursor = 0
+		return m, nil
+	case "enter":
+		m.searching = false
+		m.searchInput.Blur()
+		return m, nil
+	case "up":
+		if m.cursor > 0 {
+			m.cursor--
+		}
+		return m, nil
+	case "down":
+		if m.cursor < m.totalRows()-1 {
+			m.cursor++
+		}
+		return m, nil
+	default:
+		var cmd tea.Cmd
+		m.searchInput, cmd = m.searchInput.Update(msg)
+		m.applyFilter()
+		return m, cmd
+	}
+}
+
 // View renders the contents table.
 func (m S3ContentsModel) View() string {
 	var b strings.Builder
@@ -143,6 +232,12 @@ func (m S3ContentsModel) View() string {
 	b.WriteString(sepStyle.Render("  " + strings.Repeat("-", sepLen)))
 	b.WriteString("\n\n")
 
+	// Search bar.
+	if m.searching {
+		b.WriteString("  " + renderSearchBox(m.searchInput.View()))
+		b.WriteString("\n\n")
+	}
+
 	// Column widths.
 	colName := 44
 	colSize := 12
@@ -159,7 +254,7 @@ func (m S3ContentsModel) View() string {
 	b.WriteString(tableHeaderStyle.Render(header))
 	b.WriteString("\n")
 
-	hasUpRow := m.currentPrefix != ""
+	hasUpRow := m.currentPrefix != "" && !m.searching
 	rowIdx := 0
 
 	// ".." row for navigating up.
@@ -182,7 +277,7 @@ func (m S3ContentsModel) View() string {
 	}
 
 	// Object rows.
-	for i, obj := range m.objects {
+	for i, obj := range m.filtered {
 		prefix := "  "
 		var name, size, modified, storage string
 
@@ -232,14 +327,14 @@ func (m S3ContentsModel) View() string {
 		b.WriteString("\n")
 	}
 
-	if len(m.objects) == 0 && !hasUpRow {
+	if len(m.filtered) == 0 && !hasUpRow {
 		b.WriteString(helpStyle.Render("  (empty)"))
 		b.WriteString("\n")
 	}
 
 	// Footer.
 	b.WriteString("\n")
-	footer := fmt.Sprintf("  Showing %d objects", len(m.objects))
+	footer := fmt.Sprintf("  Showing %d objects", len(m.filtered))
 	if m.continuationToken != nil {
 		footer += " | [n] load more"
 	}
@@ -251,7 +346,7 @@ func (m S3ContentsModel) View() string {
 
 // helpKeys returns context-appropriate keybinding hints.
 func (m S3ContentsModel) helpKeys() string {
-	keys := "up/down navigate | enter open"
+	keys := "↑↓ navigate | enter open | / search | gg top | G bottom"
 	if m.currentPrefix != "" {
 		keys += " | backspace up"
 	}
@@ -270,15 +365,15 @@ type contentsRow struct {
 }
 
 func (m S3ContentsModel) totalRows() int {
-	total := len(m.objects)
-	if m.currentPrefix != "" {
-		total++ // ".." row
+	total := len(m.filtered)
+	if m.currentPrefix != "" && !m.searching {
+		total++
 	}
 	return total
 }
 
 func (m S3ContentsModel) rowAtCursor() *contentsRow {
-	hasUpRow := m.currentPrefix != ""
+	hasUpRow := m.currentPrefix != "" && !m.searching
 	if hasUpRow && m.cursor == 0 {
 		return &contentsRow{isUpRow: true}
 	}
@@ -286,10 +381,10 @@ func (m S3ContentsModel) rowAtCursor() *contentsRow {
 	if hasUpRow {
 		objIdx--
 	}
-	if objIdx < 0 || objIdx >= len(m.objects) {
+	if objIdx < 0 || objIdx >= len(m.filtered) {
 		return nil
 	}
-	return &contentsRow{object: &m.objects[objIdx]}
+	return &contentsRow{object: &m.filtered[objIdx]}
 }
 
 func (m S3ContentsModel) buildBreadcrumb() string {
@@ -310,4 +405,23 @@ func (m S3ContentsModel) buildBreadcrumb() string {
 		result.WriteString(" /")
 	}
 	return result.String()
+}
+
+func (m *S3ContentsModel) applyFilter() {
+	query := strings.ToLower(m.searchInput.Value())
+	if query == "" {
+		m.filtered = make([]awsClient.S3Object, len(m.objects))
+		copy(m.filtered, m.objects)
+		m.cursor = 0
+		return
+	}
+	m.filtered = make([]awsClient.S3Object, 0)
+	for _, obj := range m.objects {
+		if strings.Contains(strings.ToLower(obj.DisplayName), query) {
+			m.filtered = append(m.filtered, obj)
+		}
+	}
+	if m.cursor >= m.totalRows() {
+		m.cursor = max(0, m.totalRows()-1)
+	}
 }

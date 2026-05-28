@@ -22,6 +22,7 @@ type RegionsModel struct {
 	searchInput      textinput.Model
 	searching        bool
 	preferredRegions []string
+	pendingG         bool
 }
 
 // NewRegionsModel creates a RegionsModel. Preferred regions appear first,
@@ -122,6 +123,9 @@ func (m RegionsModel) updateSearching(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m RegionsModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	wasG := m.pendingG
+	m.pendingG = false
+
 	switch msg.String() {
 	case "q":
 		return m, tea.Quit
@@ -131,6 +135,18 @@ func (m RegionsModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.searching = true
 		m.searchInput.Focus()
 		return m, textinput.Blink
+	case "g":
+		if wasG {
+			m.cursor = 0
+			m.page = 0
+		} else {
+			m.pendingG = true
+		}
+	case "G":
+		if len(m.filtered) > 0 {
+			m.cursor = len(m.filtered) - 1
+			m.page = m.cursor / regionsPerPage
+		}
 	case "up", "k":
 		if m.cursor > 0 {
 			m.cursor--
@@ -262,14 +278,18 @@ func (m RegionsModel) renderPagination() string {
 	}
 
 	var dots strings.Builder
-	for i := 0; i < total; i++ {
-		if i == m.page {
-			dots.WriteString(activeItemStyle.Render("●"))
-		} else {
-			dots.WriteString(helpStyle.Render("○"))
-		}
-		if i < total-1 {
-			dots.WriteString(" ")
+	if total > 10 {
+		dots.WriteString(activeItemStyle.Render(fmt.Sprintf("[%d/%d]", m.page+1, total)))
+	} else {
+		for i := 0; i < total; i++ {
+			if i == m.page {
+				dots.WriteString(activeItemStyle.Render("●"))
+			} else {
+				dots.WriteString(helpStyle.Render("○"))
+			}
+			if i < total-1 {
+				dots.WriteString(" ")
+			}
 		}
 	}
 

@@ -64,6 +64,32 @@ type LaunchTemplateDetailMsg struct {
 	Err      error
 }
 
+// FetchInstanceDetailMsg requests async fetch of instance volumes/interfaces.
+type FetchInstanceDetailMsg struct {
+	InstanceID string
+	Region     string
+}
+
+// InstanceDetailLoadedMsg carries the fetched instance detail.
+type InstanceDetailLoadedMsg struct {
+	CacheKey string
+	Detail   *awsClient.InstanceDetailInfo
+	Err      error
+}
+
+// FetchMountInfoMsg requests an SSM-based mount info fetch.
+type FetchMountInfoMsg struct {
+	InstanceID string
+	Region     string
+}
+
+// MountInfoLoadedMsg carries the fetched mount info.
+type MountInfoLoadedMsg struct {
+	InstanceID string
+	Mounts     []awsClient.MountInfo
+	Err        error
+}
+
 // NewEC2Controller creates an EC2Controller that immediately starts
 // fetching instances.
 func NewEC2Controller(pool *awsClient.ClientPool, regions []string, cfg *config.Config) *EC2Controller {
@@ -110,6 +136,20 @@ func (c *EC2Controller) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case LaunchTemplateDetailMsg:
 		c.instances.SetLTDetail(msg.CacheKey, msg.Detail, msg.Err)
+		return c, nil
+
+	case FetchInstanceDetailMsg:
+		return c, tea.Batch(
+			c.fetchInstanceDetail(msg.InstanceID, msg.Region),
+			c.fetchMountInfo(msg.InstanceID, msg.Region),
+		)
+
+	case InstanceDetailLoadedMsg:
+		c.instances.SetInstanceDetail(msg.CacheKey, msg.Detail, msg.Err)
+		return c, nil
+
+	case MountInfoLoadedMsg:
+		c.instances.SetMountInfo(msg.InstanceID, msg.Mounts, msg.Err)
 		return c, nil
 
 	case RefreshInstancesMsg:
@@ -181,9 +221,9 @@ func (c *EC2Controller) HelpKeys() string {
 		return "ctrl+c quit"
 	}
 	if c.instances.singleSelect {
-		return "↑↓ navigate | ←→ pages | enter select | s sort | / search | d LT detail | esc back | q quit"
+		return "↑↓ navigate | ←→ pages | enter select | s sort | / search | i detail | esc back | q quit"
 	}
-	return "↑↓ navigate | ←→ pages | space select | ctrl+a all | enter SSH | s sort | / search | d LT detail | r refresh | esc back | q quit"
+	return "↑↓ navigate | ←→ pages | space select | ctrl+a all | enter SSH | s sort | / search | i detail | r refresh | esc back | q quit"
 }
 
 func (c *EC2Controller) fetchInstances() tea.Cmd {
@@ -218,5 +258,24 @@ func (c *EC2Controller) fetchLTDetail(templateID, version, region string) tea.Cm
 		client := pool.GetEC2Client(region)
 		detail, err := awsClient.FetchLaunchTemplateDetail(ctx, client, templateID, version)
 		return LaunchTemplateDetailMsg{CacheKey: cacheKey, Detail: detail, Err: err}
+	}
+}
+
+func (c *EC2Controller) fetchInstanceDetail(instanceID, region string) tea.Cmd {
+	pool := c.pool
+	return func() tea.Msg {
+		ctx := context.Background()
+		client := pool.GetEC2Client(region)
+		detail, err := awsClient.FetchInstanceDetail(ctx, client, instanceID)
+		return InstanceDetailLoadedMsg{CacheKey: instanceID, Detail: detail, Err: err}
+	}
+}
+
+func (c *EC2Controller) fetchMountInfo(instanceID, region string) tea.Cmd {
+	pool := c.pool
+	return func() tea.Msg {
+		ctx := context.Background()
+		mounts, err := awsClient.FetchMountInfo(ctx, pool, region, instanceID)
+		return MountInfoLoadedMsg{InstanceID: instanceID, Mounts: mounts, Err: err}
 	}
 }

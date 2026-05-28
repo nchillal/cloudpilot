@@ -35,10 +35,10 @@ const instancesPerPage = 20
 type instInputMode int
 
 const (
-	instModeNormal     instInputMode = iota
+	instModeNormal instInputMode = iota
 	instModeSearching
 	instModeSortSelect
-	instModeLTDetail
+	instModeDetail
 )
 
 // instSortField identifies which column to sort by.
@@ -99,6 +99,12 @@ type InstancesModel struct {
 	ltDetailError   string
 	showUserData    bool // toggled with 'u' in detail view
 	detailScroll    int  // scroll offset for detail view
+
+	instanceDetailCache   map[string]*awsClient.InstanceDetailInfo
+	instanceDetailLoading bool
+	instanceDetailError   string
+	mountInfoLoading      bool
+	pendingG              bool
 }
 
 func NewInstancesModel(instances []awsClient.EC2Instance, errors []error, cfg *config.Config) InstancesModel {
@@ -154,6 +160,82 @@ func (m *InstancesModel) SetLTDetail(cacheKey string, detail *awsClient.LaunchTe
 	m.ltDetailError = ""
 }
 
+// SetInstanceDetail stores the fetched instance detail in the cache.
+func (m *InstancesModel) SetInstanceDetail(cacheKey string, detail *awsClient.InstanceDetailInfo, err error) {
+	m.instanceDetailLoading = false
+	if err != nil {
+		m.instanceDetailError = err.Error()
+		return
+	}
+	if m.instanceDetailCache == nil {
+		m.instanceDetailCache = make(map[string]*awsClient.InstanceDetailInfo)
+	}
+	m.instanceDetailCache[cacheKey] = detail
+	m.instanceDetailError = ""
+}
+
+// SetMountInfo merges SSM-derived mount info into the cached instance detail.
+func (m *InstancesModel) SetMountInfo(instanceID string, mounts []awsClient.MountInfo, err error) {
+	m.mountInfoLoading = false
+	if err != nil {
+		if m.instanceDetailCache != nil {
+			if detail, ok := m.instanceDetailCache[instanceID]; ok && detail != nil {
+				detail.MountInfoError = err.Error()
+			}
+		}
+		return
+	}
+	if m.instanceDetailCache == nil {
+		return
+	}
+	detail, ok := m.instanceDetailCache[instanceID]
+	if !ok || detail == nil {
+		return
+	}
+	mountMap := make(map[string]awsClient.MountInfo)
+	serialMap := make(map[string]awsClient.MountInfo) // vol ID → mount info (NVMe)
+	for _, mi := range mounts {
+		mountMap[mi.DeviceName] = mi
+		short := strings.TrimPrefix(mi.DeviceName, "/dev/")
+		mountMap[short] = mi
+		// Xen remapping: xvd* ↔ sd* (kernel remaps /dev/sdk → /dev/xvdk)
+		if strings.HasPrefix(short, "xvd") {
+			sdName := "sd" + strings.TrimPrefix(short, "xvd")
+			mountMap["/dev/"+sdName] = mi
+			mountMap[sdName] = mi
+		} else if strings.HasPrefix(short, "sd") {
+			xvdName := "xvd" + strings.TrimPrefix(short, "sd")
+			mountMap["/dev/"+xvdName] = mi
+			mountMap[xvdName] = mi
+		}
+		// NVMe serial contains volume ID without dash (e.g., "vol0abc123def")
+		if mi.Serial != "" {
+			normalized := strings.ReplaceAll(mi.Serial, "-", "")
+			serialMap[normalized] = mi
+		}
+	}
+	for i := range detail.Volumes {
+		devName := detail.Volumes[i].DeviceName
+		if mi, ok := mountMap[devName]; ok {
+			detail.Volumes[i].MountPoint = mi.MountPoint
+			detail.Volumes[i].FsUsage = mi.UsedPct
+		} else {
+			short := strings.TrimPrefix(devName, "/dev/")
+			if mi, ok := mountMap[short]; ok {
+				detail.Volumes[i].MountPoint = mi.MountPoint
+				detail.Volumes[i].FsUsage = mi.UsedPct
+			} else if detail.Volumes[i].VolumeID != "" {
+				// NVMe fallback: match by volume ID in serial field
+				volNorm := strings.ReplaceAll(detail.Volumes[i].VolumeID, "-", "")
+				if mi, ok := serialMap[volNorm]; ok {
+					detail.Volumes[i].MountPoint = mi.MountPoint
+					detail.Volumes[i].FsUsage = mi.UsedPct
+				}
+			}
+		}
+	}
+}
+
 // fixedTotal returns the total fixed column width including the LT column.
 func (m *InstancesModel) fixedTotal() int {
 	return colFixedTotal + colWidthLT
@@ -161,9 +243,9 @@ func (m *InstancesModel) fixedTotal() int {
 
 func (m *InstancesModel) helpKeys() string {
 	if m.singleSelect {
-		return "↑↓ navigate | ←→ pages | enter select | s sort | / search | d LT detail | esc back | q quit"
+		return "↑↓ navigate | ←→ pages | enter select | s sort | / search | i detail | esc back | q quit"
 	}
-	return "↑↓ navigate | ←→ pages | space select | ctrl+a all | enter SSH | s sort | / search | d LT detail | r refresh | esc back | q quit"
+	return "↑↓ navigate | ←→ pages | space select | ctrl+a all | enter SSH | s sort | / search | i detail | r refresh | esc back | q quit"
 }
 
 func (m InstancesModel) instTotalPages() int {
@@ -202,6 +284,31 @@ func (m InstancesModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		return m, nil
 
+	case tea.MouseMsg:
+		switch msg.Type {
+		case tea.MouseWheelUp:
+			if m.mode == instModeDetail {
+				if m.detailScroll > 0 {
+					m.detailScroll--
+				}
+			} else if m.mode == instModeNormal {
+				if m.cursor > 0 {
+					m.cursor--
+					m.page = m.cursor / instancesPerPage
+				}
+			}
+		case tea.MouseWheelDown:
+			if m.mode == instModeDetail {
+				m.detailScroll++
+			} else if m.mode == instModeNormal {
+				if m.cursor < len(m.filtered)-1 {
+					m.cursor++
+					m.page = m.cursor / instancesPerPage
+				}
+			}
+		}
+		return m, nil
+
 	case tea.KeyMsg:
 		m.statusMsg = ""
 
@@ -210,7 +317,7 @@ func (m InstancesModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateSearching(msg)
 		case instModeSortSelect:
 			return m.updateSortSelect(msg)
-		case instModeLTDetail:
+		case instModeDetail:
 			switch msg.String() {
 			case "u":
 				m.showUserData = !m.showUserData
@@ -228,7 +335,7 @@ func (m InstancesModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			case "pgdown":
 				m.detailScroll += 10
-			case "esc", "d", "enter", "q":
+			case "esc", "i", "enter", "q":
 				m.mode = instModeNormal
 				m.showUserData = false
 				m.detailScroll = 0
@@ -326,6 +433,9 @@ func (m InstancesModel) updateSortSelect(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m InstancesModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	wasG := m.pendingG
+	m.pendingG = false
+
 	switch msg.String() {
 	case "q":
 		return m, tea.Quit
@@ -337,7 +447,6 @@ func (m InstancesModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, textinput.Blink
 	case "s":
 		m.mode = instModeSortSelect
-		// Position cursor on active column.
 		m.sortCursor = 0
 		for i, sc := range instSortColumns {
 			if sc.field == m.sortField {
@@ -346,6 +455,18 @@ func (m InstancesModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+	case "g":
+		if wasG {
+			m.cursor = 0
+			m.page = 0
+		} else {
+			m.pendingG = true
+		}
+	case "G":
+		if len(m.filtered) > 0 {
+			m.cursor = len(m.filtered) - 1
+			m.page = m.cursor / instancesPerPage
+		}
 	case "up", "k":
 		if m.cursor > 0 {
 			m.cursor--
@@ -382,30 +503,46 @@ func (m InstancesModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleEnter()
 	case "r":
 		return m, func() tea.Msg { return RefreshInstancesMsg{} }
-	case "d":
-		if len(m.filtered) > 0 && m.filtered[m.cursor].LaunchTemplateID != "" {
+	case "i":
+		if len(m.filtered) > 0 {
 			inst := m.filtered[m.cursor]
-			m.mode = instModeLTDetail
+			m.mode = instModeDetail
 			m.ltDetailError = ""
+			m.instanceDetailError = ""
 			m.detailScroll = 0
 			m.showUserData = false
-			cacheKey := inst.LaunchTemplateID + ":" + inst.LaunchTemplateVersion
-			if m.ltDetailCache != nil {
-				if _, ok := m.ltDetailCache[cacheKey]; ok {
-					return m, nil // already cached
+
+			var cmds []tea.Cmd
+
+			if m.instanceDetailCache == nil || m.instanceDetailCache[inst.InstanceID] == nil {
+				m.instanceDetailLoading = true
+				m.mountInfoLoading = true
+				cmds = append(cmds, func() tea.Msg {
+					return FetchInstanceDetailMsg{
+						InstanceID: inst.InstanceID,
+						Region:     inst.Region,
+					}
+				})
+			}
+
+			if inst.LaunchTemplateID != "" {
+				cacheKey := inst.LaunchTemplateID + ":" + inst.LaunchTemplateVersion
+				if m.ltDetailCache == nil || m.ltDetailCache[cacheKey] == nil {
+					m.ltDetailLoading = true
+					cmds = append(cmds, func() tea.Msg {
+						return FetchLTDetailMsg{
+							TemplateID: inst.LaunchTemplateID,
+							Version:    inst.LaunchTemplateVersion,
+							Region:     inst.Region,
+						}
+					})
 				}
 			}
-			// Fire async fetch.
-			m.ltDetailLoading = true
-			return m, func() tea.Msg {
-				return FetchLTDetailMsg{
-					TemplateID: inst.LaunchTemplateID,
-					Version:    inst.LaunchTemplateVersion,
-					Region:     inst.Region,
-				}
+
+			if len(cmds) > 0 {
+				return m, tea.Batch(cmds...)
 			}
-		} else if len(m.filtered) > 0 {
-			m.statusMsg = "This instance has no launch template."
+			return m, nil
 		}
 	}
 
@@ -685,6 +822,11 @@ func (m *InstancesModel) instanceMatches(inst awsClient.EC2Instance, query strin
 			return true
 		}
 	}
+	for _, f := range fields {
+		if fuzzyMatch(f, query) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -721,15 +863,18 @@ func (m InstancesModel) View() string {
 		b.WriteString("\n")
 	}
 
-	// Launch Template detail overlay.
-	if m.mode == instModeLTDetail && m.cursor < len(m.filtered) {
+	// Unified instance detail overlay (instance info + volumes + NICs + LT).
+	if m.mode == instModeDetail && m.cursor < len(m.filtered) {
 		inst := m.filtered[m.cursor]
-		b.WriteString("\n")
-		b.WriteString(activeItemStyle.Render("  Launch Template Details") + "\n")
 
-		sep := "  ─────────────────────────────────────────────────"
-		b.WriteString(helpStyle.Render(sep) + "\n")
+		sep := "  ─────────────────────────────────────────────────────────────────────────────────"
+		encStyle := lipgloss.NewStyle().Foreground(catYellow).Bold(true)
 
+		section := func(title string) {
+			b.WriteString("\n")
+			b.WriteString(titleStyle.Render("  "+title) + "\n")
+			b.WriteString(helpStyle.Render(sep) + "\n")
+		}
 		row := func(label, value string) {
 			fmt.Fprintf(&b, "  %-24s %s\n", activeItemStyle.Render(label), value)
 		}
@@ -737,112 +882,200 @@ func (m InstancesModel) View() string {
 			fmt.Fprintf(&b, "  %-24s %s\n", activeItemStyle.Render(label), warningStyle.Render(value))
 		}
 
+		section("Instance Details")
 		row("Instance:", inst.Name+" ("+inst.InstanceID+")")
-		row("Template ID:", inst.LaunchTemplateID)
-		row("Launched Version:", "v"+inst.LaunchTemplateVersion)
+		row("Type:", inst.InstanceType)
+		row("AZ:", inst.AvailabilityZone)
+		row("Private IP:", inst.IPAddress)
 
-		// Show drift info from Phase 2 metadata.
-		if m.ltResolved && m.templateInfo != nil {
-			if info, ok := m.templateInfo[inst.LaunchTemplateID]; ok && !info.Deleted {
-				row("Template Name:", info.Name)
-				row("Latest Version:", "v"+strconv.FormatInt(info.LatestVersion, 10))
-				if m.isStale(inst) {
-					warnRow("Drift Status:", "DRIFTED — instance is behind latest")
-				} else {
-					fmt.Fprintf(&b, "  %-24s %s\n", activeItemStyle.Render("Drift Status:"), selectedStyle.Render("Current"))
+		instDetail, instCached := m.instanceDetailCache[inst.InstanceID]
+
+		section("EBS Volumes")
+
+		if m.instanceDetailLoading && !instCached {
+			b.WriteString(helpStyle.Render("  Loading...") + "\n")
+		} else if m.instanceDetailError != "" && !instCached {
+			warnRow("Error:", m.instanceDetailError)
+		} else if instCached && instDetail != nil {
+			if len(instDetail.Volumes) == 0 {
+				b.WriteString(helpStyle.Render("  (none)") + "\n")
+			} else {
+				volHeader := fmt.Sprintf("  %-14s %-22s %8s  %-6s %-10s  %-12s %-7s  %s",
+					"Device", "Volume ID", "Size", "Type", "State", "Mount", "Used", "Perf")
+				b.WriteString(tableHeaderStyle.Render(volHeader) + "\n")
+
+				for _, v := range instDetail.Volumes {
+					mount := v.MountPoint
+					if mount == "" {
+						mount = "-"
+					}
+					usage := v.FsUsage
+					if usage == "" {
+						usage = "-"
+					}
+					perf := ""
+					if v.IOPS > 0 {
+						perf = fmt.Sprintf("%d IOPS", v.IOPS)
+					}
+					if v.Throughput > 0 {
+						if perf != "" {
+							perf += " · "
+						}
+						perf += fmt.Sprintf("%d MB/s", v.Throughput)
+					}
+					if v.Encrypted {
+						if perf != "" {
+							perf += "  "
+						}
+						perf += encStyle.Render("⚿ enc")
+					}
+					line := fmt.Sprintf("  %-14s %-22s %4d GiB  %-6s %-10s  %-12s %-7s  %s",
+						v.DeviceName, v.VolumeID, v.Size, v.VolumeType, v.AttachState,
+						mount, usage, perf)
+					b.WriteString(line + "\n")
+				}
+
+				if m.mountInfoLoading {
+					b.WriteString(helpStyle.Render("  fetching mounts via SSM...") + "\n")
+				}
+			}
+			if instDetail.MountInfoError != "" {
+				warnRow("Mount info:", "unavailable: "+instDetail.MountInfoError)
+			}
+		}
+
+		section("Network Interfaces")
+
+		if m.instanceDetailLoading && !instCached {
+			b.WriteString(helpStyle.Render("  Loading...") + "\n")
+		} else if instCached && instDetail != nil {
+			if len(instDetail.NetworkInterfaces) == 0 {
+				b.WriteString(helpStyle.Render("  (none)") + "\n")
+			} else {
+				niHeader := fmt.Sprintf("  %-22s %-16s %-16s %-22s %s",
+					"Interface ID", "Private IP", "Public IP", "Subnet", "Status")
+				b.WriteString(tableHeaderStyle.Render(niHeader) + "\n")
+
+				for _, ni := range instDetail.NetworkInterfaces {
+					pub := ni.PublicIP
+					if pub == "" {
+						pub = "-"
+					}
+					line := fmt.Sprintf("  %-22s %-16s %-16s %-22s %s",
+						ni.InterfaceID, ni.PrivateIP, pub, ni.SubnetID, ni.Status)
+					b.WriteString(line + "\n")
+					if len(ni.SecurityGroups) > 0 {
+						fmt.Fprintf(&b, "    %-22s %s\n",
+							helpStyle.Render("Security Groups:"),
+							strings.Join(ni.SecurityGroups, ", "))
+					}
+					if ni.Description != "" {
+						fmt.Fprintf(&b, "    %-22s %s\n",
+							helpStyle.Render("Description:"), ni.Description)
+					}
 				}
 			}
 		}
 
-		// Show full configuration from detail cache.
-		cacheKey := inst.LaunchTemplateID + ":" + inst.LaunchTemplateVersion
-		detail, cached := m.ltDetailCache[cacheKey]
+		if inst.LaunchTemplateID != "" {
+			section("Launch Template")
 
-		if m.ltDetailLoading && !cached {
-			b.WriteString("\n")
-			b.WriteString(helpStyle.Render("  Loading template configuration...") + "\n")
-		} else if m.ltDetailError != "" && !cached {
-			b.WriteString("\n")
-			warnRow("Config Error:", m.ltDetailError)
-		} else if cached && detail != nil {
-			b.WriteString("\n")
-			b.WriteString(activeItemStyle.Render("  Template Configuration (v"+inst.LaunchTemplateVersion+")") + "\n")
-			b.WriteString(helpStyle.Render(sep) + "\n")
+			row("Template ID:", inst.LaunchTemplateID)
+			row("Launched Version:", "v"+inst.LaunchTemplateVersion)
 
-			if detail.ImageID != "" {
-				row("AMI:", detail.ImageID)
-			}
-			if detail.InstanceType != "" {
-				row("Instance Type:", detail.InstanceType)
-			}
-			if detail.KeyName != "" {
-				row("Key Pair:", detail.KeyName)
-			}
-			if detail.IAMInstanceProfile != "" {
-				row("IAM Profile:", detail.IAMInstanceProfile)
-			}
-			row("EBS Optimized:", boolYesNo(detail.EBSOptimized))
-			row("Monitoring:", boolYesNo(detail.Monitoring))
-			row("IMDSv2 Required:", boolYesNo(detail.MetadataV2Required))
-			row("Termination Protect:", boolYesNo(detail.TerminationProtection))
-
-			if len(detail.SecurityGroupIDs) > 0 {
-				row("Security Groups:", strings.Join(detail.SecurityGroupIDs, ", "))
-			}
-			if len(detail.BlockDevices) > 0 {
-				for i, bd := range detail.BlockDevices {
-					if i == 0 {
-						row("Block Devices:", bd)
+			if m.ltResolved && m.templateInfo != nil {
+				if info, ok := m.templateInfo[inst.LaunchTemplateID]; ok && !info.Deleted {
+					row("Template Name:", info.Name)
+					row("Latest Version:", "v"+strconv.FormatInt(info.LatestVersion, 10))
+					if m.isStale(inst) {
+						warnRow("Drift Status:", "DRIFTED — instance is behind latest")
 					} else {
-						fmt.Fprintf(&b, "  %-24s %s\n", "", bd)
+						fmt.Fprintf(&b, "  %-24s %s\n", activeItemStyle.Render("Drift Status:"), selectedStyle.Render("Current"))
 					}
 				}
 			}
-			if len(detail.NetworkInterfaces) > 0 {
-				for i, ni := range detail.NetworkInterfaces {
-					if i == 0 {
-						row("Network Interfaces:", ni)
+
+			cacheKey := inst.LaunchTemplateID + ":" + inst.LaunchTemplateVersion
+			ltDetail, ltCached := m.ltDetailCache[cacheKey]
+
+			if m.ltDetailLoading && !ltCached {
+				b.WriteString(helpStyle.Render("  Loading template configuration...") + "\n")
+			} else if m.ltDetailError != "" && !ltCached {
+				warnRow("Config Error:", m.ltDetailError)
+			} else if ltCached && ltDetail != nil {
+				if ltDetail.ImageID != "" {
+					row("AMI:", ltDetail.ImageID)
+				}
+				if ltDetail.InstanceType != "" {
+					row("Instance Type:", ltDetail.InstanceType)
+				}
+				if ltDetail.KeyName != "" {
+					row("Key Pair:", ltDetail.KeyName)
+				}
+				if ltDetail.IAMInstanceProfile != "" {
+					row("IAM Profile:", ltDetail.IAMInstanceProfile)
+				}
+				row("EBS Optimized:", boolYesNo(ltDetail.EBSOptimized))
+				row("Monitoring:", boolYesNo(ltDetail.Monitoring))
+				row("IMDSv2 Required:", boolYesNo(ltDetail.MetadataV2Required))
+				row("Termination Protect:", boolYesNo(ltDetail.TerminationProtection))
+
+				if len(ltDetail.SecurityGroupIDs) > 0 {
+					row("Security Groups:", strings.Join(ltDetail.SecurityGroupIDs, ", "))
+				}
+				if len(ltDetail.BlockDevices) > 0 {
+					for i, bd := range ltDetail.BlockDevices {
+						if i == 0 {
+							row("Block Devices:", bd)
+						} else {
+							fmt.Fprintf(&b, "  %-24s %s\n", "", bd)
+						}
+					}
+				}
+				if len(ltDetail.NetworkInterfaces) > 0 {
+					for i, ni := range ltDetail.NetworkInterfaces {
+						if i == 0 {
+							row("Network Interfaces:", ni)
+						} else {
+							fmt.Fprintf(&b, "  %-24s %s\n", "", ni)
+						}
+					}
+				}
+				if ltDetail.UserDataPresent {
+					if m.showUserData {
+						row("User Data:", "Press u to hide")
+						b.WriteString("\n")
+						for _, line := range strings.Split(ltDetail.UserData, "\n") {
+							b.WriteString("    " + line + "\n")
+						}
+						b.WriteString("\n")
 					} else {
-						fmt.Fprintf(&b, "  %-24s %s\n", "", ni)
+						row("User Data:", "Present (press u to show)")
 					}
 				}
-			}
-			if detail.UserDataPresent {
-				if m.showUserData {
-					row("User Data:", "Press u to hide")
-					b.WriteString("\n")
-					// Render user data content with indentation.
-					for _, line := range strings.Split(detail.UserData, "\n") {
-						b.WriteString("    " + line + "\n")
-					}
-					b.WriteString("\n")
-				} else {
-					row("User Data:", "Present (press u to show)")
+				if ltDetail.VersionDescription != "" {
+					row("Version Description:", ltDetail.VersionDescription)
 				}
-			}
-			if detail.VersionDescription != "" {
-				row("Version Description:", detail.VersionDescription)
-			}
-			if detail.CreatedBy != "" {
-				row("Created By:", detail.CreatedBy)
-			}
-			if detail.CreateTime != "" {
-				row("Created At:", detail.CreateTime)
+				if ltDetail.CreatedBy != "" {
+					row("Created By:", ltDetail.CreatedBy)
+				}
+				if ltDetail.CreateTime != "" {
+					row("Created At:", ltDetail.CreateTime)
+				}
 			}
 		}
 
+		b.WriteString("\n")
 		b.WriteString(helpStyle.Render(sep) + "\n")
-		b.WriteString(helpStyle.Render("  u toggle user data | ↑↓ scroll | esc/d/enter to close") + "\n")
+		b.WriteString(helpStyle.Render("  u toggle user data  ·  ↑↓ scroll  ·  esc/i/enter close") + "\n")
 		b.WriteString("\n")
 
-		// Apply scroll to the detail content.
 		content := b.String()
 		lines := strings.Split(content, "\n")
-		viewHeight := m.height - 2 // leave room for chrome
+		viewHeight := m.height - 2
 		if viewHeight < 5 {
 			viewHeight = 5
 		}
-		// Clamp scroll offset.
 		maxScroll := len(lines) - viewHeight
 		if maxScroll < 0 {
 			maxScroll = 0
@@ -999,17 +1232,22 @@ func (m InstancesModel) instRenderPagination() string {
 
 	var dots strings.Builder
 	if total > 1 {
-		for i := 0; i < total; i++ {
-			if i == m.page {
-				dots.WriteString(activeItemStyle.Render("●"))
-			} else {
-				dots.WriteString(helpStyle.Render("○"))
+		if total > 10 {
+			dots.WriteString(activeItemStyle.Render(fmt.Sprintf("[%d/%d]", m.page+1, total)))
+			dots.WriteString("  ")
+		} else {
+			for i := 0; i < total; i++ {
+				if i == m.page {
+					dots.WriteString(activeItemStyle.Render("●"))
+				} else {
+					dots.WriteString(helpStyle.Render("○"))
+				}
+				if i < total-1 {
+					dots.WriteString(" ")
+				}
 			}
-			if i < total-1 {
-				dots.WriteString(" ")
-			}
+			dots.WriteString("  ")
 		}
-		dots.WriteString("  ")
 	}
 
 	selectedInfo := ""

@@ -23,12 +23,13 @@ type ProfilesModel struct {
 	profiles       []string
 	filtered       []string
 	cursor         int
-	page           int    // current page (0-based)
+	page           int
 	searchInput    textinput.Model
 	searching      bool
-	loaded         bool   // true once profiles have been fetched (even if empty)
-	defaultProfile string // pre-position cursor on this profile if set
+	loaded         bool
+	defaultProfile string
 	err            error
+	pendingG       bool
 }
 
 // NewProfilesModel creates a ProfilesModel. The actual profile list is loaded
@@ -161,6 +162,9 @@ func (m ProfilesModel) updateSearching(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m ProfilesModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	wasG := m.pendingG
+	m.pendingG = false
+
 	switch msg.String() {
 	case "q":
 		return m, tea.Quit
@@ -170,6 +174,18 @@ func (m ProfilesModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.searching = true
 		m.searchInput.Focus()
 		return m, textinput.Blink
+	case "g":
+		if wasG {
+			m.cursor = 0
+			m.page = 0
+		} else {
+			m.pendingG = true
+		}
+	case "G":
+		if len(m.filtered) > 0 {
+			m.cursor = len(m.filtered) - 1
+			m.page = m.cursor / profilesPerPage
+		}
 	case "up", "k":
 		if m.cursor > 0 {
 			m.cursor--
@@ -267,14 +283,18 @@ func (m ProfilesModel) renderPagination() string {
 	}
 
 	var dots strings.Builder
-	for i := 0; i < total; i++ {
-		if i == m.page {
-			dots.WriteString(activeItemStyle.Render("●"))
-		} else {
-			dots.WriteString(helpStyle.Render("○"))
-		}
-		if i < total-1 {
-			dots.WriteString(" ")
+	if total > 10 {
+		dots.WriteString(activeItemStyle.Render(fmt.Sprintf("[%d/%d]", m.page+1, total)))
+	} else {
+		for i := 0; i < total; i++ {
+			if i == m.page {
+				dots.WriteString(activeItemStyle.Render("●"))
+			} else {
+				dots.WriteString(helpStyle.Render("○"))
+			}
+			if i < total-1 {
+				dots.WriteString(" ")
+			}
 		}
 	}
 

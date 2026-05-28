@@ -99,6 +99,7 @@ type tableBrowser struct {
 	revealing     bool
 
 	width, height int
+	pendingG      bool
 }
 
 func newTableBrowser(cfg tableBrowserConfig, entries []tableBrowserEntry, errors []error) tableBrowser {
@@ -184,6 +185,31 @@ func (tb *tableBrowser) IsDetailState() bool {
 // HandleMsg processes non-key messages (blink, viewport scroll, window resize).
 // Must be called from the view model's Update for any msg that isn't tea.KeyMsg.
 func (tb *tableBrowser) HandleMsg(msg tea.Msg) tea.Cmd {
+	if mouseMsg, ok := msg.(tea.MouseMsg); ok {
+		switch mouseMsg.Type {
+		case tea.MouseWheelUp:
+			if tb.state == tbStateDetail && tb.detailReady {
+				var cmd tea.Cmd
+				tb.detailVP, cmd = tb.detailVP.Update(msg)
+				return cmd
+			}
+			if tb.cursor > 0 {
+				tb.cursor--
+				tb.page = tb.cursor / tbPerPage
+			}
+		case tea.MouseWheelDown:
+			if tb.state == tbStateDetail && tb.detailReady {
+				var cmd tea.Cmd
+				tb.detailVP, cmd = tb.detailVP.Update(msg)
+				return cmd
+			}
+			if tb.cursor < len(tb.filtered)-1 {
+				tb.cursor++
+				tb.page = tb.cursor / tbPerPage
+			}
+		}
+		return nil
+	}
 	if tb.state == tbStateDetail && tb.detailReady {
 		var cmd tea.Cmd
 		tb.detailVP, cmd = tb.detailVP.Update(msg)
@@ -303,6 +329,9 @@ func (tb *tableBrowser) handleSortSelectKey(msg tea.KeyMsg) (tbAction, tea.Cmd) 
 
 func (tb *tableBrowser) handleNormalKey(msg tea.KeyMsg) (tbAction, tea.Cmd) {
 	tb.statusMsg = ""
+	wasG := tb.pendingG
+	tb.pendingG = false
+
 	switch msg.String() {
 	case "q":
 		return tbActionQuit, nil
@@ -314,13 +343,24 @@ func (tb *tableBrowser) handleNormalKey(msg tea.KeyMsg) (tbAction, tea.Cmd) {
 		return tbActionNone, textinput.Blink
 	case "s":
 		tb.mode = tbModeSortSelect
-		// Position sort cursor on the currently active column.
 		if tb.sort.columnIndex >= 0 {
 			tb.sortCursor = tb.sort.columnIndex
 		} else {
 			tb.sortCursor = 0
 		}
 		return tbActionNone, nil
+	case "g":
+		if wasG {
+			tb.cursor = 0
+			tb.page = 0
+		} else {
+			tb.pendingG = true
+		}
+	case "G":
+		if len(tb.filtered) > 0 {
+			tb.cursor = len(tb.filtered) - 1
+			tb.page = tb.cursor / tbPerPage
+		}
 	case "up", "k":
 		if tb.cursor > 0 {
 			tb.cursor--
@@ -475,6 +515,17 @@ func (tb *tableBrowser) entryMatches(e tableBrowserEntry, query string) bool {
 	}
 	for _, col := range e.Columns {
 		if strings.Contains(strings.ToLower(col), query) {
+			return true
+		}
+	}
+	if fuzzyMatch(e.Name, query) {
+		return true
+	}
+	if fuzzyMatch(e.Region, query) {
+		return true
+	}
+	for _, col := range e.Columns {
+		if fuzzyMatch(col, query) {
 			return true
 		}
 	}
@@ -654,17 +705,22 @@ func (tb *tableBrowser) viewTable() string {
 
 	var dots strings.Builder
 	if total > 1 {
-		for i := 0; i < total; i++ {
-			if i == tb.page {
-				dots.WriteString(activeItemStyle.Render("●"))
-			} else {
-				dots.WriteString(helpStyle.Render("○"))
+		if total > 10 {
+			dots.WriteString(activeItemStyle.Render(fmt.Sprintf("[%d/%d]", tb.page+1, total)))
+			dots.WriteString("  ")
+		} else {
+			for i := 0; i < total; i++ {
+				if i == tb.page {
+					dots.WriteString(activeItemStyle.Render("●"))
+				} else {
+					dots.WriteString(helpStyle.Render("○"))
+				}
+				if i < total-1 {
+					dots.WriteString(" ")
+				}
 			}
-			if i < total-1 {
-				dots.WriteString(" ")
-			}
+			dots.WriteString("  ")
 		}
-		dots.WriteString("  ")
 	}
 
 	stats := fmt.Sprintf("  %spage %d/%d | %d total%s | fetched %s ago",
