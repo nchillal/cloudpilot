@@ -3,7 +3,7 @@ package tui
 import (
 	"testing"
 
-	awsClient "github.com/nchillal/cloudpilot/internal/aws"
+	awsClient "github.pie.apple.com/nchillalemohan/cloudpilot/internal/aws"
 )
 
 func TestFormatLTVersion(t *testing.T) {

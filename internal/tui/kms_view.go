@@ -3,7 +3,7 @@ package tui
 import (
 	tea "github.com/charmbracelet/bubbletea"
 
-	awsClient "github.com/nchillal/cloudpilot/internal/aws"
+	awsClient "github.pie.apple.com/nchillalemohan/cloudpilot/internal/aws"
 )
 
 // KMSKeysModel presents a searchable table of KMS keys.

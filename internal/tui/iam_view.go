@@ -3,7 +3,7 @@ package tui
 import (
 	tea "github.com/charmbracelet/bubbletea"
 
-	awsClient "github.com/nchillal/cloudpilot/internal/aws"
+	awsClient "github.pie.apple.com/nchillalemohan/cloudpilot/internal/aws"
 )
 
 // IAMRolesListModel presents a searchable table of IAM roles.
