@@ -12,8 +12,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	awsClient "github.pie.apple.com/nchillalemohan/cloudpilot/internal/aws"
-	"github.pie.apple.com/nchillalemohan/cloudpilot/internal/config"
+	awsClient "github.com/nchillal/cloudpilot/internal/aws"
+	"github.com/nchillal/cloudpilot/internal/config"
 )
 
 // S3 message types.

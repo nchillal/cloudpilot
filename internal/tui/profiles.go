@@ -7,7 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/bubbles/textinput"
 
-	awsClient "github.pie.apple.com/nchillalemohan/cloudpilot/internal/aws"
+	awsClient "github.com/nchillal/cloudpilot/internal/aws"
 )
 
 // profilesLoadedMsg carries the result of async profile loading.

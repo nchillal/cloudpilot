@@ -6,9 +6,9 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.pie.apple.com/nchillalemohan/cloudpilot/internal/config"
-	"github.pie.apple.com/nchillalemohan/cloudpilot/internal/iterm"
-	"github.pie.apple.com/nchillalemohan/cloudpilot/internal/tui"
+	"github.com/nchillal/cloudpilot/internal/config"
+	"github.com/nchillal/cloudpilot/internal/iterm"
+	"github.com/nchillal/cloudpilot/internal/tui"
 )
 
 func main() {

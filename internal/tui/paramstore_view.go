@@ -3,7 +3,7 @@ package tui
 import (
 	tea "github.com/charmbracelet/bubbletea"
 
-	awsClient "github.pie.apple.com/nchillalemohan/cloudpilot/internal/aws"
+	awsClient "github.com/nchillal/cloudpilot/internal/aws"
 )
 
 // ParamStoreModel presents a searchable table of SSM Parameter Store parameters.

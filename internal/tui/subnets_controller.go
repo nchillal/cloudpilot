@@ -8,7 +8,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	awsClient "github.pie.apple.com/nchillalemohan/cloudpilot/internal/aws"
+	awsClient "github.com/nchillal/cloudpilot/internal/aws"
 )
 
 // SubnetsController owns the VPC/subnet browsing flow.

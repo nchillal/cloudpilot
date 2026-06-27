@@ -1,6 +1,6 @@
 package aws
 
-import "github.pie.apple.com/nchillalemohan/cloudpilot/internal/aws/awserr"
+import "github.com/nchillal/cloudpilot/internal/aws/awserr"
 
 // IsSSORenewError reports whether the error indicates an expired or missing
 // SSO/credential token that can be fixed by running "aws sso login".

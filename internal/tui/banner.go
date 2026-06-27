@@ -6,7 +6,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
-	"github.pie.apple.com/nchillalemohan/cloudpilot/internal/session"
+	"github.com/nchillal/cloudpilot/internal/session"
 )
 
 var readOnlyBannerStyle = lipgloss.NewStyle().

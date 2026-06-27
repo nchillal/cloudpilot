@@ -1,4 +1,4 @@
-module github.pie.apple.com/nchillalemohan/cloudpilot
+module github.com/nchillal/cloudpilot
 
 go 1.26.2
 

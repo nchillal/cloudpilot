@@ -15,9 +15,9 @@ import (
 	"github.com/charmbracelet/huh"
 	"github.com/charmbracelet/lipgloss"
 
-	awsClient "github.pie.apple.com/nchillalemohan/cloudpilot/internal/aws"
-	"github.pie.apple.com/nchillalemohan/cloudpilot/internal/config"
-	"github.pie.apple.com/nchillalemohan/cloudpilot/internal/ebs"
+	awsClient "github.com/nchillal/cloudpilot/internal/aws"
+	"github.com/nchillal/cloudpilot/internal/config"
+	"github.com/nchillal/cloudpilot/internal/ebs"
 )
 
 // ── Messages ───────────────────────────────────────────────────────────────

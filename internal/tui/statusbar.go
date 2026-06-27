@@ -3,7 +3,7 @@ package tui
 import (
 	"github.com/charmbracelet/lipgloss"
 
-	"github.pie.apple.com/nchillalemohan/cloudpilot/internal/session"
+	"github.com/nchillal/cloudpilot/internal/session"
 )
 
 // dryRunBadgeStyle renders the DRY-RUN badge in green (safe).
