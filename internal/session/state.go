@@ -13,7 +13,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/nchillal/cloudpilot/internal/audit"
+	"github.pie.apple.com/nchillalemohan/cloudpilot/internal/audit"
 )
 
 // Mode controls whether actions actually call AWS APIs.

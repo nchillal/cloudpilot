@@ -8,7 +8,7 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	"github.com/charmbracelet/lipgloss"
 
-	awsClient "github.com/nchillal/cloudpilot/internal/aws"
+	awsClient "github.pie.apple.com/nchillalemohan/cloudpilot/internal/aws"
 )
 
 // SubnetsModel presents a hierarchical, scrollable view of Region -> VPC -> Subnets.
